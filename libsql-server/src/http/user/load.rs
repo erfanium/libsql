@@ -1,5 +1,4 @@
 use std::io;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::extract::State as AxumState;
@@ -41,13 +40,7 @@ pub(super) async fn handle_load(
                 return Err(Error::NotAPrimary);
             }
             let config = ns.config();
-            let blocked = config.block_reads
-                || config.block_writes
-                || ns
-                    .db
-                    .block_writes()
-                    .is_some_and(|b| b.load(Ordering::SeqCst));
-            if blocked {
+            if config.block_reads || config.block_writes {
                 return Err(Error::Blocked(config.block_reason.clone()));
             }
             Ok(ns.db.connection_maker())

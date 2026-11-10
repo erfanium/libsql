@@ -17,7 +17,6 @@ use crate::common::{http::Client, net::SimServer, snapshot_metrics};
 
 mod replica_restart;
 mod replication;
-mod schema_dbs;
 
 pub fn make_cluster(sim: &mut Sim, num_replica: usize, disable_namespaces: bool) {
     init_tracing();
@@ -309,7 +308,7 @@ fn large_proxy_query() {
 }
 
 #[test]
-fn replicate_from_shared_schema() {
+fn replicate_schema_to_replica() {
     let mut sim = Builder::new()
         .simulation_duration(Duration::from_secs(10000))
         .tcp_capacity(100000)

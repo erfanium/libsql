@@ -155,6 +155,7 @@ impl StmtKind {
             // that already created a database, which is always the case for sqld
             "encoding" => Some(Self::Read),
             "schema_version" if body.is_none() => Some(Self::Read),
+            "user_version" if body.is_some() => Some(Self::DDL),
             // always ok to be served by primary
             "defer_foreign_keys" | "foreign_keys" | "foreign_key_list" | "foreign_key_check" | "collation_list"
             | "data_version" | "freelist_count" | "integrity_check" | "legacy_file_format"
@@ -222,14 +223,6 @@ impl StmtKind {
     #[must_use]
     pub fn is_release(&self) -> bool {
         matches!(self, Self::Release)
-    }
-
-    /// Returns true if this statement is a transaction related statement
-    pub(crate) fn is_txn(&self) -> bool {
-        matches!(
-            self,
-            Self::TxnEnd | Self::TxnBegin | Self::Release | Self::Savepoint
-        )
     }
 }
 
@@ -405,14 +398,6 @@ impl Statement {
             self.kind,
             StmtKind::Read | StmtKind::TxnEnd | StmtKind::TxnBegin
         )
-    }
-
-    pub(crate) fn is_pragma(&self) -> bool {
-        // adding a flag to the program would break the serialization, so we do that instead
-        match self.stmt.split_whitespace().next() {
-            Some(s) => s.trim().eq_ignore_ascii_case("pragma"),
-            None => false,
-        }
     }
 }
 

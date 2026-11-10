@@ -14,16 +14,17 @@ use crate::replication::ReplicationInfo;
 use crate::stats::Stats;
 use crate::BLOCKING_RT;
 
+use self::managed_schema::AppliedSchemaVersion;
 use self::meta_store::MetaStoreHandle;
 pub use self::name::NamespaceName;
 pub use self::store::NamespaceStore;
 
 pub mod broadcasters;
 pub(crate) mod configurator;
+pub mod managed_schema;
 pub mod meta_store;
 mod name;
 pub mod replication_wal;
-mod schema_lock;
 mod store;
 
 pub type ResetCb = Box<dyn Fn(ResetOp) + Send + Sync + 'static>;
@@ -65,6 +66,7 @@ pub struct Namespace {
     stats: Arc<Stats>,
     db_config_store: MetaStoreHandle,
     path: Arc<Path>,
+    schema_version: AppliedSchemaVersion,
 }
 
 impl Namespace {
@@ -101,9 +103,6 @@ impl Namespace {
             Some(logger) => logger.replication_info(),
             None => ReplicationInfo::replica(),
         };
-        if let Database::Schema(_) = &self.db {
-            info.kind = "schema";
-        }
         // a replica has no log: what it applied so far is in its stats
         if info.replication_index.is_none() {
             info.replication_index = Some(self.stats.get_current_frame_no()).filter(|ri| *ri > 0);

@@ -1,6 +1,6 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -44,7 +44,6 @@ pub(super) async fn make_primary_connection_maker(
     db_path: &Path,
     name: &NamespaceName,
     restore_option: RestoreOption,
-    block_writes: Arc<AtomicBool>,
     join_set: &mut JoinSet<anyhow::Result<()>>,
     resolve_attach_path: ResolveNamespacePathFn,
     broadcaster: BroadcasterHandle,
@@ -171,7 +170,6 @@ pub(super) async fn make_primary_connection_maker(
             auto_checkpoint,
             get_current_frame_no,
             encryption_config,
-            block_writes,
             resolve_attach_path,
             make_wal_manager.clone(),
         )

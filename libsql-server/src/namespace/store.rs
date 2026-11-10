@@ -21,8 +21,8 @@ use crate::stats::Stats;
 
 use super::broadcasters::{BroadcasterHandle, BroadcasterRegistry};
 use super::configurator::{DynConfigurator, NamespaceConfigurators};
+use super::managed_schema;
 use super::meta_store::{MetaStore, MetaStoreHandle};
-use super::schema_lock::SchemaLocksRegistry;
 use super::{Namespace, ResetCb, ResetOp, ResolveNamespacePathFn, RestoreOption};
 
 type NamespaceEntry = Arc<RwLock<Option<Namespace>>>;
@@ -46,7 +46,6 @@ pub struct NamespaceStoreInner {
     allow_lazy_creation: bool,
     has_shutdown: AtomicBool,
     snapshot_at_shutdown: bool,
-    schema_locks: SchemaLocksRegistry,
     broadcasters: BroadcasterRegistry,
     configurators: NamespaceConfigurators,
     db_kind: DatabaseKind,
@@ -91,7 +90,6 @@ impl NamespaceStore {
                 allow_lazy_creation,
                 has_shutdown: AtomicBool::new(false),
                 snapshot_at_shutdown,
-                schema_locks: Default::default(),
                 broadcasters: Default::default(),
                 configurators,
                 db_kind,
@@ -300,7 +298,7 @@ impl NamespaceStore {
             .store_and_maybe_flush(Some(to_config.into()), false)
             .await?;
         let to_ns = self
-            .get_configurator(&from_config.get())
+            .get_configurator()
             .fork(
                 from_ns,
                 from_config,
@@ -332,10 +330,14 @@ impl NamespaceStore {
 
         let f = {
             let name = namespace.clone();
+            let meta_store = &self.inner.metadata;
             move |ns: NamespaceEntry| async move {
                 let lock = ns.read().await;
                 match &*lock {
-                    Some(ns) => Ok(f(ns)),
+                    Some(ns) => {
+                        managed_schema::migrate_to_latest(ns, meta_store).await?;
+                        Ok(f(ns))
+                    }
                     // the namespace was taken out of the entry
                     None => Err(Error::NamespaceDoesntExist(name.to_string())),
                 }
@@ -370,7 +372,7 @@ impl NamespaceStore {
         restore_option: RestoreOption,
     ) -> crate::Result<Namespace> {
         let ns = self
-            .get_configurator(&config.get())
+            .get_configurator()
             .setup(
                 config,
                 restore_option,
@@ -419,18 +421,6 @@ impl NamespaceStore {
         restore_option: RestoreOption,
         db_config: DatabaseConfig,
     ) -> crate::Result<()> {
-        if let Some(shared_schema_name) = &db_config.shared_schema_name {
-            // we hold a lock for the duration of the namespace creation
-            let _lock = self
-                .inner
-                .schema_locks
-                .acquire_shared(shared_schema_name.clone())
-                .await;
-            return self
-                .fork(shared_schema_name.clone(), namespace, db_config, None)
-                .await;
-        };
-
         // With namespaces disabled, the default namespace can be auto-created,
         // otherwise it's an error.
         // FIXME: move the default namespace check out of this function.
@@ -445,8 +435,12 @@ impl NamespaceStore {
         tracing::debug!("storing db config");
         handle.store(db_config).await?;
         tracing::debug!("completed storing db config, loading namespace");
-        self.load_namespace(&namespace, handle, restore_option)
+        let entry = self
+            .load_namespace(&namespace, handle, restore_option)
             .await?;
+        if let Some(ns) = &*entry.read().await {
+            managed_schema::migrate_to_latest(ns, &self.inner.metadata).await?;
+        }
 
         tracing::debug!("completed loading namespace");
 
@@ -507,15 +501,8 @@ impl NamespaceStore {
         &self.inner.metadata
     }
 
-    pub(crate) fn schema_locks(&self) -> &SchemaLocksRegistry {
-        &self.inner.schema_locks
-    }
-
-    fn get_configurator(&self, db_config: &DatabaseConfig) -> &DynConfigurator {
+    fn get_configurator(&self) -> &DynConfigurator {
         match self.inner.db_kind {
-            DatabaseKind::Primary if db_config.is_shared_schema => {
-                self.inner.configurators.configure_schema().unwrap()
-            }
             DatabaseKind::Primary => self.inner.configurators.configure_primary().unwrap(),
             DatabaseKind::Replica => self.inner.configurators.configure_replica().unwrap(),
         }
@@ -528,7 +515,7 @@ impl NamespaceStore {
         prune_all: bool,
         bottomless_db_id_init: NamespaceBottomlessDbIdInit,
     ) -> crate::Result<()> {
-        self.get_configurator(db_config)
+        self.get_configurator()
             .cleanup(namespace, db_config, prune_all, bottomless_db_id_init)
             .await
     }

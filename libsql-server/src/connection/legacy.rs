@@ -1,6 +1,5 @@
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use libsql_sys::wal::wrapper::{WrapWal, WrappedWal};
@@ -44,7 +43,6 @@ pub struct MakeLegacyConnection<W> {
     /// return sqlite busy. To mitigate that, we hold on to one connection
     _db: Option<LegacyConnection<W>>,
     encryption_config: Option<EncryptionConfig>,
-    block_writes: Arc<AtomicBool>,
     resolve_attach_path: ResolveNamespacePathFn,
     make_wal_manager: Arc<dyn Fn() -> InnerWalManager + Sync + Send + 'static>,
 }
@@ -66,7 +64,6 @@ where
         auto_checkpoint: u32,
         current_frame_no: GetCurrentFrameNo,
         encryption_config: Option<EncryptionConfig>,
-        block_writes: Arc<AtomicBool>,
         resolve_attach_path: ResolveNamespacePathFn,
         make_wal_manager: Arc<dyn Fn() -> InnerWalManager + Sync + Send + 'static>,
     ) -> Result<Self> {
@@ -85,7 +82,6 @@ where
             _db: None,
             wal_wrapper,
             encryption_config,
-            block_writes,
             resolve_attach_path,
             connection_manager: ConnectionManager::new(txn_timeout),
             make_wal_manager,
@@ -142,7 +138,6 @@ where
                 encryption_config: self.encryption_config.clone(),
             },
             self.get_current_frame_no.clone(),
-            self.block_writes.clone(),
             self.resolve_attach_path.clone(),
             self.connection_manager.clone(),
             self.make_wal_manager.clone(),
@@ -181,7 +176,6 @@ impl LegacyConnection<libsql_sys::wal::wrapper::PassthroughWalWrapper> {
             MetaStoreHandle::new_test(),
             QueryBuilderConfig::default(),
             Arc::new(|| None),
-            Default::default(),
             Arc::new(|_| unreachable!()),
             ConnectionManager::new(TXN_TIMEOUT),
             Arc::new(|| Sqlite3WalManager::default()),
@@ -317,7 +311,6 @@ where
         config_store: MetaStoreHandle,
         builder_config: QueryBuilderConfig,
         current_frame_no_receiver: GetCurrentFrameNo,
-        block_writes: Arc<AtomicBool>,
         resolve_attach_path: ResolveNamespacePathFn,
         connection_manager: ConnectionManager,
         make_wal: Arc<dyn Fn() -> InnerWalManager + Sync + Send + 'static>,
@@ -338,7 +331,6 @@ where
                     config_store,
                     builder_config,
                     current_frame_no_receiver,
-                    block_writes,
                     resolve_attach_path,
                 )?;
 

@@ -1,4 +1,4 @@
-use crate::{namespace::NamespaceName, LIBSQL_PAGE_SIZE};
+use crate::LIBSQL_PAGE_SIZE;
 use bytesize::mb;
 use rusqlite::types::ToSqlOutput;
 use rusqlite::ToSql;
@@ -28,9 +28,7 @@ pub struct DatabaseConfig {
     #[serde(default = "default_max_row_size")]
     pub max_row_size: u64,
     #[serde(default)]
-    pub is_shared_schema: bool,
-    #[serde(default)]
-    pub shared_schema_name: Option<NamespaceName>,
+    pub managed_schema_id: Option<i64>,
     #[serde(default)]
     pub durability_mode: DurabilityMode,
 }
@@ -55,8 +53,7 @@ impl Default for DatabaseConfig {
             txn_timeout: Some(TXN_TIMEOUT),
             allow_attach: false,
             max_row_size: default_max_row_size(),
-            is_shared_schema: false,
-            shared_schema_name: None,
+            managed_schema_id: None,
             durability_mode: DurabilityMode::default(),
         }
     }
@@ -74,12 +71,7 @@ impl From<&metadata::DatabaseConfig> for DatabaseConfig {
             txn_timeout: value.txn_timeout_s.map(Duration::from_secs),
             allow_attach: value.allow_attach,
             max_row_size: value.max_row_size.unwrap_or_else(default_max_row_size),
-            is_shared_schema: value.shared_schema.unwrap_or(false),
-            // namespace name is coming from primary, we assume it's valid
-            shared_schema_name: value
-                .shared_schema_name
-                .clone()
-                .map(NamespaceName::new_unchecked),
+            managed_schema_id: value.managed_schema_id,
             durability_mode: match value.durability_mode {
                 None => DurabilityMode::default(),
                 Some(m) => DurabilityMode::from(metadata::DurabilityMode::try_from(m)),
@@ -100,8 +92,7 @@ impl From<&DatabaseConfig> for metadata::DatabaseConfig {
             txn_timeout_s: value.txn_timeout.map(|d| d.as_secs()),
             allow_attach: value.allow_attach,
             max_row_size: Some(value.max_row_size),
-            shared_schema: Some(value.is_shared_schema),
-            shared_schema_name: value.shared_schema_name.as_ref().map(|s| s.to_string()),
+            managed_schema_id: value.managed_schema_id,
             durability_mode: Some(metadata::DurabilityMode::from(value.durability_mode).into()),
         }
     }

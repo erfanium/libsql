@@ -20,6 +20,7 @@ use url::Url;
 use crate::connection::config::{DatabaseConfig, DurabilityMode};
 use crate::error::{Error, LoadDumpError};
 use crate::hrana;
+use crate::namespace::managed_schema::{ManagedSchema, SchemaMigration};
 use crate::namespace::{DumpStream, NamespaceName, NamespaceStore, RestoreOption};
 use crate::net::Connector;
 use crate::replication::ReplicationInfo;
@@ -79,6 +80,19 @@ where
         )
         .route("/v1/namespaces/:namespace", delete(handle_delete_namespace))
         .route("/v1/namespaces/:namespace/stats", get(stats::handle_stats))
+        .route(
+            "/v1/schemas",
+            get(handle_list_schemas).post(handle_create_schema),
+        )
+        .route("/v1/schemas/:schema_id", get(handle_get_schema))
+        .route(
+            "/v1/schemas/:schema_id/migrations",
+            get(handle_list_migrations).post(handle_create_migration),
+        )
+        .route(
+            "/v1/schemas/:schema_id/migrations/:version",
+            get(handle_get_migration),
+        )
         .route("/v1/diagnostics", get(handle_diagnostics))
         .route("/profile/heap/enable", post(enable_profile_heap))
         .route("/profile/heap/disable/:id", post(disable_profile_heap))
@@ -149,12 +163,9 @@ struct ListNamespacesResp {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 struct NamespaceListEntry {
     name: String,
-    /// The namespace is a shared schema database: its schema changes go to the databases linked
-    /// to it.
-    is_shared_schema: bool,
-    /// The shared schema database this namespace is linked to, if any: its schema changes are
-    /// meant to come from there.
-    shared_schema_name: Option<String>,
+    /// The managed schema of the namespace, if it has one: its schema only changes through the
+    /// migrations of that schema.
+    schema_id: Option<i64>,
 }
 
 #[utoipa::path(
@@ -183,8 +194,7 @@ async fn handle_list_namespaces<C>(
         .into_iter()
         .map(|(name, config)| NamespaceListEntry {
             name: name.to_string(),
-            is_shared_schema: config.is_shared_schema,
-            shared_schema_name: config.shared_schema_name.map(|n| n.to_string()),
+            schema_id: config.managed_schema_id,
         })
         .collect();
     Ok(Json(ListNamespacesResp { namespaces, next }))
@@ -218,6 +228,7 @@ async fn handle_get_config<C: Connector>(
         allow_attach: config.allow_attach,
         txn_timeout_s: config.txn_timeout.map(|d| d.as_secs() as u64),
         durability_mode: Some(config.durability_mode),
+        schema_id: config.managed_schema_id,
     };
     Ok(Json(resp))
 }
@@ -274,6 +285,11 @@ struct HttpDatabaseConfig {
     txn_timeout_s: Option<u64>,
     #[serde(default)]
     durability_mode: Option<DurabilityMode>,
+    /// The managed schema of the namespace. It is set when the namespace is created and never
+    /// changes.
+    #[serde(default, skip_deserializing)]
+    #[schema(read_only)]
+    schema_id: Option<i64>,
 }
 
 #[utoipa::path(
@@ -341,13 +357,11 @@ struct CreateNamespaceReq {
     bottomless_db_id: Option<String>,
     txn_timeout_s: Option<u64>,
     max_row_size: Option<u64>,
-    /// If true, current namespace acts as a DB used solely for multi-db schema updates.
+    /// The managed schema of the namespace. The namespace starts at the latest version of the
+    /// schema and follows its migrations: its schema can't be changed otherwise. Can't be
+    /// combined with `dump_url`.
     #[serde(default)]
-    shared_schema: bool,
-    /// If some, this is a [NamespaceName] reference to a shared schema DB.
-    #[serde(default)]
-    #[schema(value_type = Option<String>)]
-    shared_schema_name: Option<NamespaceName>,
+    schema_id: Option<i64>,
     #[serde(default)]
     allow_attach: bool,
     #[serde(default)]
@@ -371,24 +385,21 @@ async fn handle_create_namespace<C: Connector>(
 ) -> crate::Result<()> {
     let mut config = DatabaseConfig::default();
 
-    if req.shared_schema_name.is_some() && req.dump_url.is_some() {
-        return Err(Error::SharedSchemaUsageError(
-            "database using shared schema database cannot be created from a dump".to_string(),
-        ));
-    }
-
-    if let Some(ns) = req.shared_schema_name {
-        if req.shared_schema {
-            return Err(Error::SharedSchemaCreationError(
-                "shared schema database cannot reference another shared schema".to_string(),
+    if let Some(schema_id) = req.schema_id {
+        if req.dump_url.is_some() {
+            return Err(Error::ManagedSchemaUsageError(
+                "a namespace with a managed schema can't be created from a dump".to_string(),
             ));
         }
-        // TODO: move this check into meta store
-        if !app_state.namespaces.exists(&ns).await {
-            return Err(Error::NamespaceDoesntExist(ns.to_string()));
+        if app_state
+            .namespaces
+            .meta_store()
+            .latest_schema_version(schema_id)
+            .is_none()
+        {
+            return Err(Error::SchemaDoesntExist(schema_id));
         }
-
-        config.shared_schema_name = Some(ns);
+        config.managed_schema_id = Some(schema_id);
     }
 
     let dump = match req.dump_url {
@@ -399,7 +410,6 @@ async fn handle_create_namespace<C: Connector>(
     };
 
     config.bottomless_db_id = req.bottomless_db_id;
-    config.is_shared_schema = req.shared_schema;
     config.heartbeat_url = req.heartbeat_url.as_deref().map(Url::parse).transpose()?;
     config.txn_timeout = req.txn_timeout_s.map(Duration::from_secs);
     config.max_row_size = req.max_row_size.unwrap_or(config.max_row_size);
@@ -439,9 +449,9 @@ async fn handle_fork_namespace<C>(
     let to = NamespaceName::from_string(to)?;
     let from_store = app_state.namespaces.config_store(from.clone()).await?;
     let from_config = from_store.get();
-    if from_config.is_shared_schema {
-        return Err(Error::SharedSchemaUsageError(
-            "database cannot be forked from a shared schema".to_string(),
+    if from_config.managed_schema_id.is_some() {
+        return Err(Error::ManagedSchemaUsageError(
+            "a namespace with a managed schema can't be forked".to_string(),
         ));
     }
     let to_config = (*from_config).clone();
@@ -451,6 +461,173 @@ async fn handle_fork_namespace<C>(
         .await?;
 
     Ok(())
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+struct CreateSchemaReq {
+    /// Unique name of the schema.
+    name: String,
+    /// The first migration of the schema: one or more DDL statements, separated by `;`.
+    statement: String,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+struct CreateMigrationReq {
+    /// One or more DDL statements, separated by `;`, applied in a single transaction.
+    statement: String,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+struct ListSchemasResp {
+    schemas: Vec<ManagedSchema>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+struct ListMigrationsResp {
+    migrations: Vec<SchemaMigration>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/schemas",
+    tag = "schemas",
+    summary = "Create a managed schema, with its first migration",
+    request_body = CreateSchemaReq,
+    responses(
+        (status = 200, body = ManagedSchema),
+        (status = 400, description = "The statement is not made of valid DDL statements"),
+        (status = 409, description = "A schema with that name already exists"),
+    ),
+    security(("admin_key" = [])),
+)]
+async fn handle_create_schema<C>(
+    State(app_state): State<Arc<AppState<C>>>,
+    Json(req): Json<CreateSchemaReq>,
+) -> crate::Result<Json<ManagedSchema>> {
+    let schema = app_state
+        .namespaces
+        .meta_store()
+        .create_schema(req.name, req.statement)
+        .await?;
+    tracing::info!(schema_id = schema.id, name = schema.name, "created schema");
+    Ok(Json(schema))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/schemas",
+    tag = "schemas",
+    summary = "List the managed schemas",
+    responses((status = 200, body = ListSchemasResp)),
+    security(("admin_key" = [])),
+)]
+async fn handle_list_schemas<C>(
+    State(app_state): State<Arc<AppState<C>>>,
+) -> crate::Result<Json<ListSchemasResp>> {
+    let schemas = app_state.namespaces.meta_store().list_schemas().await?;
+    Ok(Json(ListSchemasResp { schemas }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/schemas/{schema_id}",
+    tag = "schemas",
+    summary = "A managed schema",
+    params(("schema_id" = i64, Path, description = "Id of the schema")),
+    responses((status = 200, body = ManagedSchema), (status = 404, description = "No such schema")),
+    security(("admin_key" = [])),
+)]
+async fn handle_get_schema<C>(
+    State(app_state): State<Arc<AppState<C>>>,
+    Path(schema_id): Path<i64>,
+) -> crate::Result<Json<ManagedSchema>> {
+    let schema = app_state
+        .namespaces
+        .meta_store()
+        .get_schema(schema_id)
+        .await?;
+    Ok(Json(schema))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/schemas/{schema_id}/migrations",
+    tag = "schemas",
+    summary = "Add a migration to a managed schema",
+    description = "The migration becomes the latest version of the schema: from then on, every namespace of the schema is migrated to it before it is used.",
+    params(("schema_id" = i64, Path, description = "Id of the schema")),
+    request_body = CreateMigrationReq,
+    responses(
+        (status = 200, body = SchemaMigration),
+        (status = 400, description = "The statement is not made of valid DDL statements, or doesn't apply to the schema"),
+        (status = 404, description = "No such schema"),
+    ),
+    security(("admin_key" = [])),
+)]
+async fn handle_create_migration<C>(
+    State(app_state): State<Arc<AppState<C>>>,
+    Path(schema_id): Path<i64>,
+    Json(req): Json<CreateMigrationReq>,
+) -> crate::Result<Json<SchemaMigration>> {
+    let migration = app_state
+        .namespaces
+        .meta_store()
+        .add_schema_migration(schema_id, req.statement)
+        .await?;
+    tracing::info!(
+        schema_id,
+        version = migration.version,
+        "added schema migration"
+    );
+    Ok(Json(migration))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/schemas/{schema_id}/migrations",
+    tag = "schemas",
+    summary = "List the migrations of a managed schema, in version order",
+    params(("schema_id" = i64, Path, description = "Id of the schema")),
+    responses((status = 200, body = ListMigrationsResp), (status = 404, description = "No such schema")),
+    security(("admin_key" = [])),
+)]
+async fn handle_list_migrations<C>(
+    State(app_state): State<Arc<AppState<C>>>,
+    Path(schema_id): Path<i64>,
+) -> crate::Result<Json<ListMigrationsResp>> {
+    let migrations = app_state
+        .namespaces
+        .meta_store()
+        .schema_migrations(schema_id)
+        .await?;
+    if migrations.is_empty() {
+        return Err(Error::SchemaDoesntExist(schema_id));
+    }
+    Ok(Json(ListMigrationsResp { migrations }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/schemas/{schema_id}/migrations/{version}",
+    tag = "schemas",
+    summary = "A migration of a managed schema",
+    params(
+        ("schema_id" = i64, Path, description = "Id of the schema"),
+        ("version" = i64, Path, description = "Version of the migration"),
+    ),
+    responses((status = 200, body = SchemaMigration), (status = 404, description = "No such schema or migration")),
+    security(("admin_key" = [])),
+)]
+async fn handle_get_migration<C>(
+    State(app_state): State<Arc<AppState<C>>>,
+    Path((schema_id, version)): Path<(i64, i64)>,
+) -> crate::Result<Json<SchemaMigration>> {
+    let migration = app_state
+        .namespaces
+        .meta_store()
+        .get_schema_migration(schema_id, version)
+        .await?;
+    Ok(Json(migration))
 }
 
 async fn dump_stream_from_url<C>(url: &Url, connector: C) -> Result<DumpStream, LoadDumpError>

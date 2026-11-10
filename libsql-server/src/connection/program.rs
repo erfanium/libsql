@@ -33,10 +33,6 @@ impl Program {
         &self.steps
     }
 
-    pub fn steps_mut(&mut self) -> Option<&mut Vec<Step>> {
-        Arc::get_mut(&mut self.steps)
-    }
-
     #[cfg(test)]
     pub fn seq(stmts: &[&str]) -> Self {
         use crate::{query::Params, query_analysis::Statement};

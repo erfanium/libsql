@@ -393,15 +393,9 @@ pub mod test {
         let (maker, manager) = metastore_connection_maker(None, tmp.path()).await.unwrap();
         let ctx = RequestContext::new(
             NamespaceName::default(),
-            MetaStore::new(
-                Default::default(),
-                tmp.path(),
-                maker().unwrap(),
-                manager,
-                crate::database::DatabaseKind::Primary,
-            )
-            .await
-            .unwrap(),
+            MetaStore::new(Default::default(), tmp.path(), maker().unwrap(), manager)
+                .await
+                .unwrap(),
         );
         let stream = make_proxy_stream(conn, ctx, ReceiverStream::new(rcv));
         pin!(stream);
@@ -424,15 +418,9 @@ pub mod test {
         let (maker, manager) = metastore_connection_maker(None, tmp.path()).await.unwrap();
         let ctx = RequestContext::new(
             NamespaceName::default(),
-            MetaStore::new(
-                Default::default(),
-                tmp.path(),
-                maker().unwrap(),
-                manager,
-                crate::database::DatabaseKind::Primary,
-            )
-            .await
-            .unwrap(),
+            MetaStore::new(Default::default(), tmp.path(), maker().unwrap(), manager)
+                .await
+                .unwrap(),
         );
         let stream = make_proxy_stream(conn, ctx, ReceiverStream::new(rcv));
 
@@ -451,15 +439,9 @@ pub mod test {
         let (maker, manager) = metastore_connection_maker(None, tmp.path()).await.unwrap();
         let ctx = RequestContext::new(
             NamespaceName::default(),
-            MetaStore::new(
-                Default::default(),
-                tmp.path(),
-                maker().unwrap(),
-                manager,
-                crate::database::DatabaseKind::Primary,
-            )
-            .await
-            .unwrap(),
+            MetaStore::new(Default::default(), tmp.path(), maker().unwrap(), manager)
+                .await
+                .unwrap(),
         );
         let stream = make_proxy_stream(conn, ctx, ReceiverStream::new(rcv));
 
@@ -480,15 +462,9 @@ pub mod test {
         let (maker, manager) = metastore_connection_maker(None, tmp.path()).await.unwrap();
         let ctx = RequestContext::new(
             NamespaceName::default(),
-            MetaStore::new(
-                Default::default(),
-                tmp.path(),
-                maker().unwrap(),
-                manager,
-                crate::database::DatabaseKind::Primary,
-            )
-            .await
-            .unwrap(),
+            MetaStore::new(Default::default(), tmp.path(), maker().unwrap(), manager)
+                .await
+                .unwrap(),
         );
         // limit the size of the response to force a split
         let stream = make_proxy_stream_inner(conn, ctx, ReceiverStream::new(rcv), 500);
@@ -542,15 +518,9 @@ pub mod test {
         let (maker, manager) = metastore_connection_maker(None, tmp.path()).await.unwrap();
         let ctx = RequestContext::new(
             NamespaceName::default(),
-            MetaStore::new(
-                Default::default(),
-                tmp.path(),
-                maker().unwrap(),
-                manager,
-                crate::database::DatabaseKind::Primary,
-            )
-            .await
-            .unwrap(),
+            MetaStore::new(Default::default(), tmp.path(), maker().unwrap(), manager)
+                .await
+                .unwrap(),
         );
         let stream = make_proxy_stream(conn, ctx, ReceiverStream::new(rcv));
 
@@ -574,15 +544,9 @@ pub mod test {
         let (maker, manager) = metastore_connection_maker(None, tmp.path()).await.unwrap();
         let ctx = RequestContext::new(
             NamespaceName::default(),
-            MetaStore::new(
-                Default::default(),
-                tmp.path(),
-                maker().unwrap(),
-                manager,
-                crate::database::DatabaseKind::Primary,
-            )
-            .await
-            .unwrap(),
+            MetaStore::new(Default::default(), tmp.path(), maker().unwrap(), manager)
+                .await
+                .unwrap(),
         );
         let stream = make_proxy_stream(conn, ctx, ReceiverStream::new(rcv));
 
@@ -606,15 +570,9 @@ pub mod test {
         let (maker, manager) = metastore_connection_maker(None, tmp.path()).await.unwrap();
         let ctx = RequestContext::new(
             NamespaceName::default(),
-            MetaStore::new(
-                Default::default(),
-                tmp.path(),
-                maker().unwrap(),
-                manager,
-                crate::database::DatabaseKind::Primary,
-            )
-            .await
-            .unwrap(),
+            MetaStore::new(Default::default(), tmp.path(), maker().unwrap(), manager)
+                .await
+                .unwrap(),
         );
         let stream = make_proxy_stream(conn, ctx, ReceiverStream::new(rcv));
 
@@ -640,15 +598,9 @@ pub mod test {
         let (maker, manager) = metastore_connection_maker(None, tmp.path()).await.unwrap();
         let ctx = RequestContext::new(
             NamespaceName::default(),
-            MetaStore::new(
-                Default::default(),
-                tmp.path(),
-                maker().unwrap(),
-                manager,
-                crate::database::DatabaseKind::Primary,
-            )
-            .await
-            .unwrap(),
+            MetaStore::new(Default::default(), tmp.path(), maker().unwrap(), manager)
+                .await
+                .unwrap(),
         );
         let stream = make_proxy_stream(conn, ctx, ReceiverStream::new(rcv));
 

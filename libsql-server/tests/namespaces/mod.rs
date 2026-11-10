@@ -2,7 +2,7 @@
 
 mod dumps;
 mod meta;
-mod shared_schema;
+mod managed_schema;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -168,7 +168,7 @@ fn list_namespaces() {
             .collect();
         assert_eq!(names, ["bar", "baz"]);
         assert_eq!(page["next"], "baz");
-        assert_eq!(page["namespaces"][0]["is_shared_schema"], false);
+        assert!(page["namespaces"][0]["schema_id"].is_null());
 
         let page = client
             .get("http://primary:8080/v1/namespaces?limit=2&after=baz")

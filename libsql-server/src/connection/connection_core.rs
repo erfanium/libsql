@@ -23,6 +23,9 @@ use super::program::{DescribeCol, DescribeParam, DescribeResponse, Program, Vm};
 
 pub type GetCurrentFrameNo = Arc<dyn Fn() -> Option<FrameNo> + Send + Sync + 'static>;
 
+const MANAGED_SCHEMA_DDL_BLOCKED: &str =
+    "the namespace has a managed schema: its schema only changes through migrations of the schema";
+
 /// The base connection type, shared between legacy and libsql-wal implementations
 pub(super) struct CoreConnection<W> {
     conn: libsql_sys::Connection<W>,
@@ -30,7 +33,6 @@ pub(super) struct CoreConnection<W> {
     config_store: MetaStoreHandle,
     builder_config: QueryBuilderConfig,
     get_current_frame_no: GetCurrentFrameNo,
-    block_writes: Arc<AtomicBool>,
     resolve_attach_path: ResolveNamespacePathFn,
     forced_rollback: bool,
     broadcaster: BroadcasterHandle,
@@ -63,7 +65,6 @@ impl<W: Wal + Send + 'static> CoreConnection<W> {
         config_store: MetaStoreHandle,
         builder_config: QueryBuilderConfig,
         get_current_frame_no: GetCurrentFrameNo,
-        block_writes: Arc<AtomicBool>,
         resolve_attach_path: ResolveNamespacePathFn,
     ) -> Result<Self> {
         let conn = open_conn_active_checkpoint(
@@ -103,7 +104,6 @@ impl<W: Wal + Send + 'static> CoreConnection<W> {
             stats,
             config_store,
             builder_config,
-            block_writes,
             resolve_attach_path,
             forced_rollback: false,
             broadcaster,
@@ -181,16 +181,15 @@ impl<W: Wal + Send + 'static> CoreConnection<W> {
         pgm: Program,
         mut builder: B,
     ) -> Result<B> {
-        let (config, stats, block_writes, resolve_attach_path) = {
+        let (config, stats, resolve_attach_path) = {
             let mut lock = this.lock();
             let config = lock.config_store.get();
             let stats = lock.stats.clone();
-            let block_writes = lock.block_writes.clone();
             let resolve_attach_path = lock.resolve_attach_path.clone();
 
             lock.update_hooks();
 
-            (config, stats, block_writes, resolve_attach_path)
+            (config, stats, resolve_attach_path)
         };
 
         builder.init(&this.lock().builder_config)?;
@@ -198,14 +197,13 @@ impl<W: Wal + Send + 'static> CoreConnection<W> {
             builder,
             &pgm,
             move |stmt_kind| {
+                if matches!(stmt_kind, StmtKind::DDL) && config.managed_schema_id.is_some() {
+                    return (true, Some(MANAGED_SCHEMA_DDL_BLOCKED.to_string()));
+                }
+
                 let should_block = match stmt_kind {
                     StmtKind::Read | StmtKind::TxnBegin => config.block_reads,
-                    StmtKind::Write => {
-                        config.block_reads
-                            || config.block_writes
-                            || block_writes.load(Ordering::SeqCst)
-                    }
-                    StmtKind::DDL => config.block_reads || config.block_writes,
+                    StmtKind::Write | StmtKind::DDL => config.block_reads || config.block_writes,
                     StmtKind::TxnEnd
                     | StmtKind::Release
                     | StmtKind::Savepoint
@@ -400,7 +398,6 @@ mod test {
             stats: Arc::new(Stats::default()),
             config_store: MetaStoreHandle::new_test(),
             builder_config: QueryBuilderConfig::default(),
-            block_writes: Default::default(),
             resolve_attach_path: Arc::new(|_| unreachable!()),
             forced_rollback: false,
             broadcaster: Default::default(),
@@ -443,7 +440,6 @@ mod test {
             DEFAULT_AUTO_CHECKPOINT,
             Arc::new(|| None),
             None,
-            Default::default(),
             Arc::new(|_| unreachable!()),
             Arc::new(|| Sqlite3WalManager::default()),
         )
@@ -489,7 +485,6 @@ mod test {
             DEFAULT_AUTO_CHECKPOINT,
             Arc::new(|| None),
             None,
-            Default::default(),
             Arc::new(|_| unreachable!()),
             Arc::new(|| Sqlite3WalManager::default()),
         )
@@ -540,7 +535,6 @@ mod test {
             DEFAULT_AUTO_CHECKPOINT,
             Arc::new(|| None),
             None,
-            Default::default(),
             Arc::new(|_| unreachable!()),
             Arc::new(|| Sqlite3WalManager::default()),
         )
@@ -623,7 +617,6 @@ mod test {
             DEFAULT_AUTO_CHECKPOINT,
             Arc::new(|| None),
             None,
-            Default::default(),
             Arc::new(|_| unreachable!()),
             Arc::new(|| Sqlite3WalManager::default()),
         )
@@ -634,15 +627,9 @@ mod test {
         let (maker, manager) = metastore_connection_maker(None, tmp.path()).await.unwrap();
         let ctx = RequestContext::new(
             NamespaceName::default(),
-            MetaStore::new(
-                Default::default(),
-                tmp.path(),
-                maker().unwrap(),
-                manager,
-                crate::database::DatabaseKind::Primary,
-            )
-            .await
-            .unwrap(),
+            MetaStore::new(Default::default(), tmp.path(), maker().unwrap(), manager)
+                .await
+                .unwrap(),
         );
         conn.execute_program(
             Program::seq(&["CREATE TABLE test (x)"]),
@@ -715,7 +702,6 @@ mod test {
             DEFAULT_AUTO_CHECKPOINT,
             Arc::new(|| None),
             None,
-            Default::default(),
             Arc::new(|_| unreachable!()),
             Arc::new(|| Sqlite3WalManager::default()),
         )

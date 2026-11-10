@@ -23,11 +23,9 @@ pub mod fork;
 mod helpers;
 mod primary;
 mod replica;
-mod schema;
 
 pub use primary::PrimaryConfigurator;
 pub use replica::ReplicaConfigurator;
-pub use schema::SchemaConfigurator;
 
 #[derive(Clone, Debug)]
 pub struct BaseNamespaceConfig {
@@ -57,7 +55,6 @@ pub type DynConfigurator = dyn ConfigureNamespace + Send + Sync + 'static;
 pub(crate) struct NamespaceConfigurators {
     replica_configurator: Option<Box<DynConfigurator>>,
     primary_configurator: Option<Box<DynConfigurator>>,
-    schema_configurator: Option<Box<DynConfigurator>>,
 }
 
 impl Default for NamespaceConfigurators {
@@ -71,7 +68,6 @@ impl NamespaceConfigurators {
         Self {
             replica_configurator: None,
             primary_configurator: None,
-            schema_configurator: None,
         }
     }
 
@@ -89,15 +85,6 @@ impl NamespaceConfigurators {
     ) -> &mut Self {
         self.replica_configurator = Some(Box::new(c));
         self
-    }
-
-    pub fn with_schema(&mut self, c: impl ConfigureNamespace + Send + Sync + 'static) -> &mut Self {
-        self.schema_configurator = Some(Box::new(c));
-        self
-    }
-
-    pub fn configure_schema(&self) -> crate::Result<&DynConfigurator> {
-        self.schema_configurator.as_deref().ok_or_else(|| todo!())
     }
 
     pub fn configure_primary(&self) -> crate::Result<&DynConfigurator> {

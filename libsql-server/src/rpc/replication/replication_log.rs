@@ -38,7 +38,6 @@ pub struct ReplicationLogService {
     collect_stats: bool,
     // whether this is an internal service. If it is an internal service, auth is checked for
     // proxied requests
-    service_internal: bool,
 
     //deprecated:
     generation_id: Uuid,
@@ -53,7 +52,6 @@ impl ReplicationLogService {
         idle_shutdown_layer: Option<IdleShutdownKicker>,
         disable_namespaces: bool,
         collect_stats: bool,
-        service_internal: bool,
     ) -> Self {
         let session_token = Uuid::new_v4().to_string().into();
         Self {
@@ -64,7 +62,6 @@ impl ReplicationLogService {
             collect_stats,
             generation_id: Uuid::new_v4(),
             replicas_with_hello: Default::default(),
-            service_internal,
         }
     }
 
@@ -183,15 +180,9 @@ impl ReplicationLogService {
     /// The frames that bring a replica to the primary's current index, then the trailer, in one
     /// response. Needs no session token.
     pub async fn sync(&self, namespace: NamespaceName, req: SyncQuery) -> Result<Sync, Status> {
-        let (logger, config, _, stats, _) = self
+        let (logger, _, _, stats, _) = self
             .logger_from_namespace(namespace, &tonic::Request::new(()), false)
             .await?;
-
-        if config.is_shared_schema && !self.service_internal {
-            return Err(tonic::Status::failed_precondition(
-                "cannot replicate a shared schema db",
-            ));
-        }
 
         let stats = if self.collect_stats {
             Some(stats)
@@ -437,14 +428,6 @@ impl ReplicationLog for ReplicationLogService {
         }
         let (logger, config, version, _, _) =
             self.logger_from_namespace(namespace, &req, false).await?;
-
-        // If we are a shared schema and serving externally (aka to embedded replica's) then
-        // return an error.
-        if config.is_shared_schema && !self.service_internal {
-            return Err(tonic::Status::failed_precondition(
-                "cannot replicate a shared schema db",
-            ));
-        }
 
         let session_hash = self.encode_session_token(version);
 

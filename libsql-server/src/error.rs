@@ -106,21 +106,18 @@ pub enum Error {
     Ref(#[from] std::sync::Arc<Self>),
     #[error("Unable to decode protobuf: {0}")]
     ProstDecode(#[from] prost::DecodeError),
-    #[error("Shared schema error: {0}")]
-    SharedSchemaCreationError(String),
-    #[error("Shared schema usage error: {0}")]
-    SharedSchemaUsageError(String),
-
-    #[error("migration error: {0}")]
-    Migration(#[from] crate::schema::Error),
-    #[error("cannot create/update/delete database config while there are pending migration on the shared schema `{0}`")]
-    PendingMigrationOnSchema(NamespaceName),
-    #[error("couldn't find requested migration job")]
-    MigrationJobNotFound,
-    #[error("cannot delete `{0}` because databases are still refering to it")]
-    HasLinkedDbs(NamespaceName),
-    #[error("ATTACH is not permitted in migration scripts")]
-    AttachInMigration,
+    #[error("Schema `{0}` doesn't exist")]
+    SchemaDoesntExist(i64),
+    #[error("Schema `{0}` already exists")]
+    SchemaAlreadyExists(String),
+    #[error("Migration `{1}` of schema `{0}` doesn't exist")]
+    MigrationDoesntExist(i64, i64),
+    #[error("Invalid migration: {0}")]
+    InvalidMigration(String),
+    #[error("Managed schema usage error: {0}")]
+    ManagedSchemaUsageError(String),
+    #[error("Failed to migrate namespace `{0}` to version {1} of its schema: {2}")]
+    ManagedSchemaMigrationFailed(NamespaceName, i64, String),
     #[error("join failure: {0}")]
     RuntimeTaskJoinError(#[from] tokio::task::JoinError),
     #[error("database is not a primary")]
@@ -211,13 +208,14 @@ impl IntoResponse for &Error {
             MetaStoreUpdateFailure(_) => self.format_err(StatusCode::INTERNAL_SERVER_ERROR),
             Ref(this) => this.as_ref().into_response(),
             ProstDecode(_) => self.format_err(StatusCode::INTERNAL_SERVER_ERROR),
-            SharedSchemaCreationError(_) => self.format_err(StatusCode::BAD_REQUEST),
-            SharedSchemaUsageError(_) => self.format_err(StatusCode::BAD_REQUEST),
-            Migration(e) => e.into_response(),
-            PendingMigrationOnSchema(_) => self.format_err(StatusCode::BAD_REQUEST),
-            MigrationJobNotFound => self.format_err(StatusCode::NOT_FOUND),
-            HasLinkedDbs(_) => self.format_err(StatusCode::BAD_REQUEST),
-            AttachInMigration => self.format_err(StatusCode::BAD_REQUEST),
+            SchemaDoesntExist(_) => self.format_err(StatusCode::NOT_FOUND),
+            SchemaAlreadyExists(_) => self.format_err(StatusCode::CONFLICT),
+            MigrationDoesntExist(_, _) => self.format_err(StatusCode::NOT_FOUND),
+            InvalidMigration(_) => self.format_err(StatusCode::BAD_REQUEST),
+            ManagedSchemaUsageError(_) => self.format_err(StatusCode::BAD_REQUEST),
+            ManagedSchemaMigrationFailed(_, _, _) => {
+                self.format_err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
             RuntimeTaskJoinError(_) => self.format_err(StatusCode::INTERNAL_SERVER_ERROR),
             NotAPrimary => self.format_err(StatusCode::BAD_REQUEST),
         }

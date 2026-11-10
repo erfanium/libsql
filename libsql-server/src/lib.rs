@@ -21,7 +21,6 @@ use crate::rpc::replication::replication_log::rpc::replication_log_server::Repli
 use crate::rpc::replication::replication_log::ReplicationLogService;
 use crate::rpc::replication::replication_log_proxy::ReplicationLogProxyService;
 use crate::rpc::run_rpc_server;
-use crate::schema::Scheduler;
 use crate::stats::Stats;
 use anyhow::Context as AnyhowContext;
 use config::{
@@ -54,12 +53,11 @@ use self::connection::connection_manager::InnerWalManager;
 use self::connection::MakeThrottledConnection;
 use self::namespace::configurator::{
     BaseNamespaceConfig, NamespaceConfigurators, PrimaryConfig, PrimaryConfigurator,
-    ReplicaConfigurator, SchemaConfigurator,
+    ReplicaConfigurator,
 };
 use self::namespace::NamespaceStore;
 use self::net::AddrIncoming;
 use self::replication::script_backup_manager::{CommandHandler, ScriptBackupManager};
-use self::schema::SchedulerHandle;
 
 mod broadcaster;
 pub mod config;
@@ -85,7 +83,6 @@ mod query;
 mod query_analysis;
 mod query_result_builder;
 mod replication;
-mod schema;
 mod stats;
 #[cfg(test)]
 mod test;
@@ -106,7 +103,7 @@ pub(crate) static BLOCKING_RT: Lazy<Runtime> = Lazy::new(|| {
 type Result<T, E = Error> = std::result::Result<T, E>;
 type StatsSender = mpsc::Sender<(NamespaceName, MetaStoreHandle, Weak<Stats>)>;
 type MakeReplicationSvc = Box<
-    dyn Fn(NamespaceStore, Option<IdleShutdownKicker>, bool, bool) -> BoxReplicationService
+    dyn Fn(NamespaceStore, Option<IdleShutdownKicker>, bool) -> BoxReplicationService
         + Send
         + 'static,
 >;
@@ -552,7 +549,6 @@ where
         };
 
         let client_config = self.get_client_config().await?;
-        let (scheduler_sender, scheduler_receiver) = mpsc::channel(128);
         let (stats_sender, stats_receiver) = mpsc::channel(1024);
 
         let base_config = BaseNamespaceConfig {
@@ -577,7 +573,6 @@ where
             &self.path,
             meta_conn,
             meta_store_wal_manager,
-            db_kind,
         )
         .await?;
 
@@ -586,7 +581,6 @@ where
                 base_config,
                 client_config.clone(),
                 &mut task_manager,
-                scheduler_sender.into(),
                 scripted_backup,
                 meta_store.clone(),
             )
@@ -627,12 +621,8 @@ where
                 }
             });
 
-            let replication_service = make_replication_svc(
-                namespace_store.clone(),
-                idle_shutdown_kicker.clone(),
-                false,
-                true,
-            );
+            let replication_service =
+                make_replication_svc(namespace_store.clone(), idle_shutdown_kicker.clone(), false);
 
             task_manager.spawn_until_shutdown(run_rpc_server(
                 proxy_service,
@@ -649,14 +639,6 @@ where
         // setup user-facing rpc services
         match db_kind {
             DatabaseKind::Primary => {
-                // The migration scheduler is only useful on the primary
-                let meta_conn = metastore_conn_maker()?;
-                let scheduler = Scheduler::new(namespace_store.clone(), meta_conn).await?;
-                task_manager.spawn_until_shutdown(async move {
-                    scheduler.run(scheduler_receiver).await;
-                    Ok(())
-                });
-
                 if self.disable_namespaces {
                     namespace_store
                         .create(
@@ -671,7 +653,6 @@ where
                     namespace_store.clone(),
                     idle_shutdown_kicker.clone(),
                     true,
-                    false, // external replication service
                 );
 
                 let proxy_svc = ProxyService::new(namespace_store.clone(), self.disable_namespaces);
@@ -752,24 +733,17 @@ where
         base_config: BaseNamespaceConfig,
         client_config: Option<(Channel, Uri)>,
         _task_manager: &mut TaskManager,
-        migration_scheduler_handle: SchedulerHandle,
         scripted_backup: Option<ScriptBackupManager>,
         _meta_store: MetaStore,
     ) -> anyhow::Result<(NamespaceConfigurators, MakeReplicationSvc)> {
-        self.legacy_configurators(
-            base_config,
-            client_config,
-            migration_scheduler_handle,
-            scripted_backup,
-        )
-        .await
+        self.legacy_configurators(base_config, client_config, scripted_backup)
+            .await
     }
 
     async fn legacy_configurators(
         &self,
         base_config: BaseNamespaceConfig,
         client_config: Option<(Channel, Uri)>,
-        migration_scheduler_handle: SchedulerHandle,
         scripted_backup: Option<ScriptBackupManager>,
     ) -> anyhow::Result<(NamespaceConfigurators, MakeReplicationSvc)> {
         let make_wal_manager = Arc::new(|| Sqlite3WalManager::default());
@@ -777,19 +751,17 @@ where
             base_config,
             client_config,
             make_wal_manager,
-            migration_scheduler_handle,
             scripted_backup,
         )?;
 
         let make_replication_svc = Box::new({
             let disable_namespaces = self.disable_namespaces;
-            move |store, idle_shutdown, collect_stats, is_internal| -> BoxReplicationService {
+            move |store, idle_shutdown, collect_stats| -> BoxReplicationService {
                 Box::new(ReplicationLogService::new(
                     store,
                     idle_shutdown,
                     disable_namespaces,
                     collect_stats,
-                    is_internal,
                 ))
             }
         });
@@ -802,7 +774,6 @@ where
         base_config: BaseNamespaceConfig,
         client_config: Option<(Channel, Uri)>,
         make_wal_manager: Arc<dyn Fn() -> InnerWalManager + Sync + Send + 'static>,
-        migration_scheduler_handle: SchedulerHandle,
         scripted_backup: Option<ScriptBackupManager>,
     ) -> anyhow::Result<NamespaceConfigurators> {
         let mut configurators = NamespaceConfigurators::empty();
@@ -818,7 +789,6 @@ where
                 base_config,
                 &mut configurators,
                 make_wal_manager,
-                migration_scheduler_handle,
                 scripted_backup,
             ),
         }
@@ -831,7 +801,6 @@ where
         base_config: BaseNamespaceConfig,
         configurators: &mut NamespaceConfigurators,
         make_wal_manager: Arc<dyn Fn() -> InnerWalManager + Sync + Send + 'static>,
-        migration_scheduler_handle: SchedulerHandle,
         scripted_backup: Option<ScriptBackupManager>,
     ) {
         let primary_config = PrimaryConfig {
@@ -842,20 +811,9 @@ where
             checkpoint_interval: self.db_config.checkpoint_interval,
         };
 
-        let primary_configurator = PrimaryConfigurator::new(
-            base_config.clone(),
-            primary_config.clone(),
-            make_wal_manager.clone(),
-        );
+        let primary_configurator =
+            PrimaryConfigurator::new(base_config.clone(), primary_config, make_wal_manager);
 
-        let schema_configurator = SchemaConfigurator::new(
-            base_config.clone(),
-            primary_config,
-            make_wal_manager.clone(),
-            migration_scheduler_handle,
-        );
-
-        configurators.with_schema(schema_configurator);
         configurators.with_primary(primary_configurator);
     }
 

@@ -13,7 +13,7 @@ pub mod timing;
 use std::sync::Arc;
 
 use anyhow::Context;
-use axum::extract::{FromRequest, Path as AxumPath, State as AxumState};
+use axum::extract::{FromRequest, State as AxumState};
 use axum::http::HeaderValue;
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
@@ -48,7 +48,6 @@ use crate::query_analysis::{predict_final_state, Statement, TxnStatus};
 use crate::query_result_builder::QueryResultBuilder;
 use crate::rpc::proxy::rpc::proxy_server::{Proxy, ProxyServer};
 use crate::rpc::replication::replication_log::ReplicationLogService;
-use crate::schema::{MigrationDetails, MigrationSummary};
 use crate::utils::services::idle_shutdown::IdleShutdownKicker;
 use crate::version;
 use crate::{hrana, TaskManager};
@@ -256,7 +255,6 @@ where
                 self.idle_shutdown_kicker.clone(),
                 self.disable_namespaces,
                 true,
-                false,
             ));
 
             let state = AppState {
@@ -348,8 +346,6 @@ where
                     "/dev/:namespace/v:version/pipeline",
                     post(handle_hrana_pipeline),
                 )
-                .route("/v1/jobs", get(handle_get_migrations))
-                .route("/v1/jobs/:job_id", get(handle_get_migration_details))
                 .layer(middleware::from_fn(timings_middleware))
                 .route(
                     "/sync",
@@ -445,58 +441,5 @@ where
         axum::Json::from_request(req, state)
             .await
             .map(|t| Json(t.0))
-    }
-}
-
-async fn handle_get_migrations(
-    AxumState(app_state): AxumState<AppState>,
-    ctx: RequestContext,
-) -> crate::Result<axum::Json<MigrationSummary>> {
-    {
-        // validate if this is a valid target for the request
-        let store = app_state
-            .namespaces
-            .config_store(ctx.namespace().clone())
-            .await?;
-        let config = (*store.get()).clone();
-        if !config.is_shared_schema {
-            tracing::warn!("invalid namespace: target is not a shared schema");
-            return Err(Error::InvalidNamespace);
-        }
-    }
-
-    let meta_store = app_state.namespaces.meta_store();
-    let summary = meta_store
-        .get_migrations_summary(ctx.namespace().clone())
-        .await?;
-
-    Ok(axum::Json(summary))
-}
-
-async fn handle_get_migration_details(
-    AxumState(app_state): AxumState<AppState>,
-    AxumPath(job_id): AxumPath<u64>,
-    ctx: RequestContext,
-) -> crate::Result<axum::Json<MigrationDetails>> {
-    {
-        // validate if this is a valid target for the request
-        let store = app_state
-            .namespaces
-            .config_store(ctx.namespace().clone())
-            .await?;
-        let config = (*store.get()).clone();
-        if !config.is_shared_schema {
-            tracing::warn!("invalid namespace: target is not a shared schema");
-            return Err(Error::InvalidNamespace);
-        }
-    }
-
-    let meta_store = app_state.namespaces.meta_store();
-    let details = meta_store
-        .get_migration_details(ctx.namespace().clone(), job_id)
-        .await?;
-    match details {
-        Some(details) => Ok(axum::Json(details)),
-        None => Err(crate::Error::MigrationJobNotFound),
     }
 }

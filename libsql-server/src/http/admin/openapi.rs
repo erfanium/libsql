@@ -9,8 +9,11 @@ use utoipa::{Modify, OpenApi};
 
 use crate::replication::ReplicationInfo;
 
+use crate::namespace::managed_schema::{ManagedSchema, SchemaMigration};
+
 use super::{
-    stats, CreateNamespaceReq, HttpDatabaseConfig, ListNamespacesResp, NamespaceListEntry,
+    stats, CreateMigrationReq, CreateNamespaceReq, CreateSchemaReq, HttpDatabaseConfig,
+    ListMigrationsResp, ListNamespacesResp, ListSchemasResp, NamespaceListEntry,
 };
 
 /// Every handler of the admin router is listed here: one that is not does not show in the docs.
@@ -18,7 +21,7 @@ use super::{
 #[openapi(
     info(
         title = "sqld admin API",
-        description = "Management of the namespaces of a sqld server. Every request carries the admin key as a bearer token."
+        description = "Management of the namespaces and managed schemas of a sqld server. Every request carries the admin key as a bearer token."
     ),
     paths(
         super::handle_list_namespaces,
@@ -31,6 +34,12 @@ use super::{
         super::handle_compact,
         super::handle_replication,
         stats::handle_stats,
+        super::handle_create_schema,
+        super::handle_list_schemas,
+        super::handle_get_schema,
+        super::handle_create_migration,
+        super::handle_list_migrations,
+        super::handle_get_migration,
         super::handle_diagnostics,
         super::handle_set_log_filter,
         super::enable_profile_heap,
@@ -42,7 +51,13 @@ use super::{
         HttpDatabaseConfig,
         ListNamespacesResp,
         NamespaceListEntry,
-        ReplicationInfo
+        ReplicationInfo,
+        CreateSchemaReq,
+        CreateMigrationReq,
+        ListSchemasResp,
+        ListMigrationsResp,
+        ManagedSchema,
+        SchemaMigration
     )),
     modifiers(&AdminKey)
 )]
@@ -115,6 +130,10 @@ mod tests {
             "/v1/namespaces/{namespace}/compact",
             "/v1/namespaces/{namespace}/replication",
             "/v1/namespaces/{namespace}/stats",
+            "/v1/schemas",
+            "/v1/schemas/{schema_id}",
+            "/v1/schemas/{schema_id}/migrations",
+            "/v1/schemas/{schema_id}/migrations/{version}",
             "/v1/diagnostics",
             "/log-filter",
         ] {

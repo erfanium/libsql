@@ -24,12 +24,10 @@ pub struct DatabaseConfig {
     pub allow_attach: bool,
     #[prost(uint64, optional, tag = "10")]
     pub max_row_size: ::core::option::Option<u64>,
-    #[prost(bool, optional, tag = "11")]
-    pub shared_schema: ::core::option::Option<bool>,
-    #[prost(string, optional, tag = "12")]
-    pub shared_schema_name: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(enumeration = "DurabilityMode", optional, tag = "13")]
     pub durability_mode: ::core::option::Option<i32>,
+    #[prost(int64, optional, tag = "14")]
+    pub managed_schema_id: ::core::option::Option<i64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

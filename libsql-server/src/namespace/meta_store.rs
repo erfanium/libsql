@@ -5,14 +5,13 @@ use std::{collections::HashMap, fs::read_dir};
 
 use bottomless::bottomless_wal::BottomlessWalWrapper;
 use bottomless::replicator::CompressionKind;
-use bottomless::SavepointTracker;
 use futures_core::Future;
 use libsql_replication::rpc::metadata;
 use libsql_sys::wal::{
     wrapper::{WalWrapper, WrappedWal},
     Sqlite3Wal, Sqlite3WalManager,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use prost::Message;
 use tokio::sync::oneshot;
 use tokio::sync::{
@@ -22,12 +21,11 @@ use tokio::sync::{
 
 use crate::config::BottomlessConfig;
 use crate::connection::config::DatabaseConfig;
-use crate::database::DatabaseKind;
-use crate::schema::{MigrationDetails, MigrationSummary};
 use crate::{
     config::MetaStoreConfig, connection::legacy::open_conn_active_checkpoint, error::Error, Result,
 };
 
+use super::managed_schema::{self, ManagedSchema, SchemaMigration};
 use super::NamespaceName;
 
 type ChangeMsg = (
@@ -74,7 +72,7 @@ struct MetaStoreInner {
     configs: tokio::sync::Mutex<HashMap<NamespaceName, Sender<InnerConfig>>>,
     conn: tokio::sync::Mutex<MetaStoreConnection>,
     wal_manager: MetaStoreWalManager,
-    db_kind: DatabaseKind,
+    schema_versions: RwLock<HashMap<i64, i64>>,
 }
 
 fn setup_connection(conn: &rusqlite::Connection) -> Result<()> {
@@ -87,17 +85,12 @@ fn setup_connection(conn: &rusqlite::Connection) -> Result<()> {
         ",
         (),
     )?;
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS shared_schema_links (
-            shared_schema_name TEXT NOT NULL,
-            namespace TEXT NOT NULL,
-            PRIMARY KEY (shared_schema_name, namespace),
-            FOREIGN KEY (shared_schema_name) REFERENCES namespace_configs (namespace) ON DELETE RESTRICT ON UPDATE RESTRICT,
-            FOREIGN KEY (namespace) REFERENCES namespace_configs (namespace) ON DELETE RESTRICT ON UPDATE RESTRICT
-        )
-        ",
-        (),
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS shared_schema_links;
+        DROP TABLE IF EXISTS pending_tasks;
+        DROP TABLE IF EXISTS jobs;",
     )?;
+    managed_schema::setup_tables(conn)?;
 
     Ok(())
 }
@@ -184,15 +177,15 @@ impl MetaStoreInner {
         conn: MetaStoreConnection,
         wal_manager: MetaStoreWalManager,
         config: MetaStoreConfig,
-        db_kind: DatabaseKind,
     ) -> Result<Self> {
         setup_connection(&conn)?;
+        let schema_versions = managed_schema::latest_versions(&conn)?;
 
         let mut this = MetaStoreInner {
             configs: Default::default(),
             conn: conn.into(),
             wal_manager,
-            db_kind,
+            schema_versions: RwLock::new(schema_versions),
         };
 
         if config.allow_recover_from_fs {
@@ -351,35 +344,11 @@ fn try_process(
 ) -> Result<()> {
     let config_encoded = metadata::DatabaseConfig::from(&*config).encode_to_vec();
 
-    let mut conn = inner.conn.blocking_lock();
-    if let Some(schema) = config.shared_schema_name.as_ref() {
-        let tx = conn.transaction()?;
-        if inner.db_kind.is_primary() {
-            if let Some(ref schema) = config.shared_schema_name {
-                if crate::schema::db::has_pending_migration_jobs(&tx, schema)? {
-                    return Err(crate::Error::PendingMigrationOnSchema(schema.clone()));
-                }
-            }
-        }
-        tx.execute(
-            "INSERT INTO namespace_configs (namespace, config) VALUES (?1, ?2) ON CONFLICT(namespace) DO UPDATE SET config=excluded.config",
-            rusqlite::params![namespace.as_str(), config_encoded],
-        )?;
-        tx.execute(
-            "DELETE FROM shared_schema_links WHERE namespace = ?",
-            rusqlite::params![namespace.as_str()],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO shared_schema_links (shared_schema_name, namespace) VALUES (?1, ?2)",
-            rusqlite::params![schema.as_str(), namespace.as_str()],
-        )?;
-        tx.commit()?;
-    } else {
-        conn.execute(
-            "INSERT INTO namespace_configs (namespace, config) VALUES (?1, ?2) ON CONFLICT(namespace) DO UPDATE SET config=excluded.config",
-            rusqlite::params![namespace.as_str(), config_encoded],
-        )?;
-    }
+    let conn = inner.conn.blocking_lock();
+    conn.execute(
+        "INSERT INTO namespace_configs (namespace, config) VALUES (?1, ?2) ON CONFLICT(namespace) DO UPDATE SET config=excluded.config",
+        rusqlite::params![namespace.as_str(), config_encoded],
+    )?;
 
     if let Err(e) = checkpoint(&conn) {
         tracing::warn!("failed to checkpoint metastore: {e}");
@@ -400,7 +369,6 @@ impl MetaStore {
         base_path: &Path,
         conn: MetaStoreConnection,
         wal_manager: MetaStoreWalManager,
-        db_kind: DatabaseKind,
     ) -> Result<Self> {
         let (changes_tx, mut changes_rx) = mpsc::channel(256);
 
@@ -409,7 +377,7 @@ impl MetaStore {
         let maybe_inner = tokio::task::spawn_blocking({
             let base_path = base_path.to_owned();
             let config = config.clone();
-            move || MetaStoreInner::new(&base_path, conn, wal_manager, config.clone(), db_kind)
+            move || MetaStoreInner::new(&base_path, conn, wal_manager, config.clone())
         })
         .await
         .unwrap();
@@ -453,7 +421,7 @@ impl MetaStore {
 
                     let inner = tokio::task::spawn_blocking({
                         let base_path = base_path.to_owned();
-                        move || MetaStoreInner::new(&base_path, conn, wal, config, db_kind)
+                        move || MetaStoreInner::new(&base_path, conn, wal, config)
                     })
                     .await
                     .unwrap()?;
@@ -517,35 +485,16 @@ impl MetaStore {
         // so, we better to acquire "conn" lock first in order to prevent situation when "configs"
         // lock is taken but "conn" lock is not free (so, we potentially will block async tasks for
         // indefinite amount of time while "conn" lock will be acquired by other thread)
-        let mut conn = self.inner.conn.blocking_lock();
+        let conn = self.inner.conn.blocking_lock();
 
         let mut configs = self.inner.configs.blocking_lock();
         let r = if let Some(sender) = configs.get(&namespace) {
             tracing::debug!("removed namespace `{}` from meta store", namespace);
             let config = sender.borrow().clone();
-            let tx = conn.transaction()?;
-            if config.config.is_shared_schema {
-                if crate::schema::db::schema_has_linked_dbs(&tx, &namespace)? {
-                    return Err(crate::Error::HasLinkedDbs(namespace.clone()));
-                }
-            }
-            if let Some(ref shared_schema) = config.config.shared_schema_name {
-                if crate::schema::db::has_pending_migration_jobs(&tx, shared_schema)? {
-                    return Err(crate::Error::PendingMigrationOnSchema(
-                        shared_schema.clone(),
-                    ));
-                }
-
-                tx.execute(
-                    "DELETE FROM shared_schema_links WHERE shared_schema_name = ? AND namespace = ?",
-                    (shared_schema.as_str(), namespace.as_str()),
-                )?;
-            }
-            tx.execute(
+            conn.execute(
                 "DELETE FROM namespace_configs WHERE namespace = ?",
                 [namespace.as_str()],
             )?;
-            tx.commit()?;
             Ok(Some(config.config))
         } else {
             tracing::trace!("namespace `{}` not found in meta store", namespace);
@@ -626,45 +575,81 @@ impl MetaStore {
         .unwrap()
     }
 
-    pub async fn get_migrations_summary(
-        &self,
-        schema: NamespaceName,
-    ) -> crate::Result<MigrationSummary> {
+    async fn with_conn<R, F>(&self, f: F) -> crate::Result<R>
+    where
+        F: FnOnce(&mut MetaStoreConnection) -> crate::Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
         let inner = self.inner.clone();
-        let summary = tokio::task::spawn_blocking(move || {
-            let mut conn = inner.conn.blocking_lock();
-            crate::schema::get_migrations_summary(&mut conn, schema)
-        })
-        .await
-        .unwrap()?;
-        Ok(summary)
+        tokio::task::spawn_blocking(move || f(&mut inner.conn.blocking_lock())).await?
     }
 
-    pub async fn get_migration_details(
+    pub async fn create_schema(
         &self,
-        schema: NamespaceName,
-        job_id: u64,
-    ) -> crate::Result<Option<MigrationDetails>> {
+        name: String,
+        statement: String,
+    ) -> crate::Result<ManagedSchema> {
         let inner = self.inner.clone();
-        let details = tokio::task::spawn_blocking(move || {
-            let mut conn = inner.conn.blocking_lock();
-            crate::schema::get_migration_details(&mut conn, schema, job_id)
+        self.with_conn(move |conn| {
+            let schema = managed_schema::create_schema(conn, &name, &statement)?;
+            inner
+                .schema_versions
+                .write()
+                .insert(schema.id, schema.version);
+            if let Err(e) = checkpoint(conn) {
+                tracing::warn!("failed to checkpoint metastore: {e}");
+            }
+            Ok(schema)
         })
         .await
-        .unwrap()?;
-        Ok(details)
     }
 
-    pub async fn backup_savepoint(&self) -> Option<SavepointTracker> {
-        if let Some(wal) = self.inner.wal_manager.wrapper() {
-            let replicator = wal.replicator();
-            let lock = replicator.lock().await;
-            return match &*lock {
-                Some(replicator) => Some(replicator.savepoint()),
-                None => None,
-            };
-        }
-        None
+    pub async fn add_schema_migration(
+        &self,
+        schema_id: i64,
+        statement: String,
+    ) -> crate::Result<SchemaMigration> {
+        let inner = self.inner.clone();
+        self.with_conn(move |conn| {
+            let migration = managed_schema::add_migration(conn, schema_id, &statement)?;
+            inner
+                .schema_versions
+                .write()
+                .insert(schema_id, migration.version);
+            if let Err(e) = checkpoint(conn) {
+                tracing::warn!("failed to checkpoint metastore: {e}");
+            }
+            Ok(migration)
+        })
+        .await
+    }
+
+    pub async fn list_schemas(&self) -> crate::Result<Vec<ManagedSchema>> {
+        self.with_conn(|conn| managed_schema::list_schemas(conn))
+            .await
+    }
+
+    pub async fn get_schema(&self, schema_id: i64) -> crate::Result<ManagedSchema> {
+        self.with_conn(move |conn| managed_schema::get_schema(conn, schema_id))
+            .await
+    }
+
+    pub async fn schema_migrations(&self, schema_id: i64) -> crate::Result<Vec<SchemaMigration>> {
+        self.with_conn(move |conn| managed_schema::list_migrations(conn, schema_id))
+            .await
+    }
+
+    pub async fn get_schema_migration(
+        &self,
+        schema_id: i64,
+        version: i64,
+    ) -> crate::Result<SchemaMigration> {
+        self.with_conn(move |conn| managed_schema::get_migration(conn, schema_id, version))
+            .await
+    }
+
+    pub fn latest_schema_version(&self, schema_id: i64) -> Option<i64> {
+        self.inner.schema_versions.read().get(&schema_id).copied()
     }
 }
 

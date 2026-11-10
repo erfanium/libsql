@@ -1,4 +1,3 @@
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::connection::legacy::{LegacyConnection, MakeLegacyConnection};
@@ -14,7 +13,6 @@ pub type PrimaryConnectionMaker =
 pub struct PrimaryDatabase {
     pub wal_wrapper: ReplicationWalWrapper,
     pub connection_maker: Arc<PrimaryConnectionMaker>,
-    pub block_writes: Arc<AtomicBool>,
 }
 
 impl PrimaryDatabase {
@@ -44,14 +42,5 @@ impl PrimaryDatabase {
         }
 
         Ok(())
-    }
-
-    pub(crate) fn replicator(
-        &self,
-    ) -> Option<Arc<tokio::sync::Mutex<Option<bottomless::replicator::Replicator>>>> {
-        if let Some(wal) = self.wal_wrapper.wrapped() {
-            return Some(wal.replicator());
-        }
-        None
     }
 }

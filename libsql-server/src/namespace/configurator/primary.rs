@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures::prelude::Future;
@@ -9,7 +8,6 @@ use tokio::task::JoinSet;
 
 use crate::connection::config::DatabaseConfig;
 use crate::connection::connection_manager::InnerWalManager;
-use crate::connection::{Connection as _, MakeConnection};
 use crate::database::{Database, PrimaryDatabase};
 use crate::namespace::broadcasters::BroadcasterHandle;
 use crate::namespace::configurator::helpers::make_primary_connection_maker;
@@ -19,7 +17,6 @@ use crate::namespace::{
     ResolveNamespacePathFn, RestoreOption,
 };
 use crate::run_periodic_checkpoint;
-use crate::schema::{has_pending_migration_task, setup_migration_table};
 
 use super::helpers::cleanup_primary;
 use super::{BaseNamespaceConfig, ConfigureNamespace, PrimaryConfig};
@@ -58,7 +55,6 @@ impl PrimaryConfigurator {
 
         tokio::fs::create_dir_all(&db_path).await?;
 
-        let block_writes = Arc::new(AtomicBool::new(false));
         let (connection_maker, wal_wrapper, stats) = make_primary_connection_maker(
             &self.primary_config,
             &self.base,
@@ -66,7 +62,6 @@ impl PrimaryConfigurator {
             &db_path,
             &namespace,
             restore_option,
-            block_writes.clone(),
             &mut join_set,
             resolve_attach_path,
             broadcaster,
@@ -74,22 +69,6 @@ impl PrimaryConfigurator {
             encryption_config,
         )
         .await?;
-
-        if meta_store_handle.get().shared_schema_name.is_some() {
-            let block_writes = block_writes.clone();
-            let conn = connection_maker.create().await?;
-            tokio::task::spawn_blocking(move || {
-                conn.with_raw(|conn| -> crate::Result<()> {
-                    setup_migration_table(conn)?;
-                    if has_pending_migration_task(conn)? {
-                        block_writes.store(true, Ordering::SeqCst);
-                    }
-                    Ok(())
-                })
-            })
-            .await
-            .unwrap()?;
-        }
 
         if let Some(checkpoint_interval) = self.primary_config.checkpoint_interval {
             join_set.spawn(run_periodic_checkpoint(
@@ -106,12 +85,12 @@ impl PrimaryConfigurator {
             db: Database::Primary(PrimaryDatabase {
                 wal_wrapper,
                 connection_maker,
-                block_writes,
             }),
             name: namespace,
             stats,
             db_config_store: meta_store_handle,
             path: db_path.into(),
+            schema_version: Default::default(),
         })
     }
 }

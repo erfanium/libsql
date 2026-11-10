@@ -1,5 +1,4 @@
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use futures::Future;
@@ -73,7 +72,6 @@ impl ConfigureNamespace for ReplicaConfigurator {
                 name.clone(),
                 rpc_client,
                 meta_store_handle.clone(),
-                store.clone(),
                 WalImpl::new_sqlite(&db_path, new_frame_sender).await?,
             )
             .await?;
@@ -217,7 +215,6 @@ impl ConfigureNamespace for ReplicaConfigurator {
                 DEFAULT_AUTO_CHECKPOINT,
                 get_current_frame_no.clone(),
                 self.base.encryption_config.clone(),
-                Arc::new(AtomicBool::new(false)), // this is always false for write proxy
                 resolve_attach_path,
                 self.make_wal_manager.clone(),
             )
@@ -274,6 +271,7 @@ impl ConfigureNamespace for ReplicaConfigurator {
                 stats,
                 db_config_store: meta_store_handle,
                 path: db_path.into(),
+                schema_version: Default::default(),
             })
         })
     }
