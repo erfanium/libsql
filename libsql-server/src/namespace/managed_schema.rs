@@ -179,10 +179,30 @@ pub(super) fn add_migration(
     let Some(latest) = latest else {
         return Err(Error::SchemaDoesntExist(schema_id));
     };
+    let last_statement: String = tx.query_row(
+        "SELECT statement FROM managed_schema_migrations WHERE schema_id = ?1 AND version = ?2",
+        [schema_id, latest],
+        |r| r.get(0),
+    )?;
+    if last_statement.trim() == statement.trim() {
+        return Err(Error::MigrationAlreadyExists(schema_id, latest));
+    }
     let migration = insert_migration(&tx, schema_id, latest + 1, statement)?;
     tx.commit()?;
 
     Ok(migration)
+}
+
+/// Deletes the schema and its migrations. The caller checks that no namespace uses it.
+pub(super) fn delete_schema(tx: &rusqlite::Transaction, schema_id: i64) -> crate::Result<()> {
+    tx.execute(
+        "DELETE FROM managed_schema_migrations WHERE schema_id = ?1",
+        [schema_id],
+    )?;
+    if tx.execute("DELETE FROM managed_schemas WHERE id = ?1", [schema_id])? == 0 {
+        return Err(Error::SchemaDoesntExist(schema_id));
+    }
+    Ok(())
 }
 
 pub(super) fn list_schemas(conn: &rusqlite::Connection) -> crate::Result<Vec<ManagedSchema>> {
@@ -371,6 +391,35 @@ mod test {
         assert_eq!(migration.version, 2);
         assert_eq!(get_schema(&meta, schema.id).unwrap().version, 2);
         assert_eq!(latest_versions(&meta).unwrap()[&schema.id], 2);
+
+        assert!(matches!(
+            add_migration(&mut meta, schema.id, " ALTER TABLE a ADD COLUMN z\n"),
+            Err(Error::MigrationAlreadyExists(_, 2))
+        ));
+        // only the latest migration counts as a duplicate
+        add_migration(&mut meta, schema.id, "CREATE INDEX a_x ON a (x)").unwrap();
+    }
+
+    #[test]
+    fn delete_schema_removes_its_migrations() {
+        let mut meta = meta_store();
+        let schema = create_schema(&mut meta, "s", "CREATE TABLE a (x)").unwrap();
+        add_migration(&mut meta, schema.id, "CREATE TABLE b (y)").unwrap();
+        let other = create_schema(&mut meta, "o", "CREATE TABLE a (x)").unwrap();
+
+        let tx = meta.transaction().unwrap();
+        delete_schema(&tx, schema.id).unwrap();
+        assert!(matches!(
+            delete_schema(&tx, schema.id),
+            Err(Error::SchemaDoesntExist(_))
+        ));
+        tx.commit().unwrap();
+
+        assert!(list_migrations(&meta, schema.id).unwrap().is_empty());
+        assert_eq!(list_schemas(&meta).unwrap().len(), 1);
+        assert_eq!(list_migrations(&meta, other.id).unwrap().len(), 1);
+        // the name is free again
+        create_schema(&mut meta, "s", "CREATE TABLE a (x)").unwrap();
     }
 
     #[test]

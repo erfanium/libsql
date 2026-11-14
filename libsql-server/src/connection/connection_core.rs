@@ -23,6 +23,8 @@ use super::program::{DescribeCol, DescribeParam, DescribeResponse, Program, Vm};
 
 pub type GetCurrentFrameNo = Arc<dyn Fn() -> Option<FrameNo> + Send + Sync + 'static>;
 
+const JOURNAL_SIZE_LIMIT: i64 = 4 * 1024 * 1024;
+
 const MANAGED_SCHEMA_DDL_BLOCKED: &str =
     "the namespace has a managed schema: its schema only changes through migrations of the schema";
 
@@ -79,6 +81,8 @@ impl<W: Wal + Send + 'static> CoreConnection<W> {
         conn.pragma_update(None, "max_page_count", config.max_db_pages)?;
         tracing::debug!("setting PRAGMA synchronous to {}", config.durability_mode);
         conn.pragma_update(None, "synchronous", config.durability_mode)?;
+        // Limit retained WAL space when SQLite resets it after a checkpoint.
+        conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
 
         conn.set_limit(
             rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
@@ -414,6 +418,61 @@ mod test {
         CoreConnection::run(conn.clone(), Program::seq(&stmts), TestBuilder::default()).unwrap();
 
         conn
+    }
+
+    #[test]
+    fn automatic_checkpoint_and_next_writer_reclaim_oversized_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let open_writer = || {
+            CoreConnection::new(
+                dir.path(),
+                Arc::new([]),
+                Sqlite3WalManager::default(),
+                Arc::new(Stats::default()),
+                Default::default(),
+                MetaStoreHandle::new_test(),
+                QueryBuilderConfig {
+                    auto_checkpoint: DEFAULT_AUTO_CHECKPOINT,
+                    ..Default::default()
+                },
+                Arc::new(|| None),
+                Arc::new(|_| unreachable!()),
+            )
+            .unwrap()
+        };
+        let first_core = open_writer();
+        let first = &first_core.conn;
+        first
+            .execute_batch(
+                "CREATE TABLE t (value BLOB);
+                 INSERT INTO t VALUES (zeroblob(4194304)), (zeroblob(4194304));",
+            )
+            .unwrap();
+        let wal = dir.path().join("data-wal");
+        assert!(wal.metadata().unwrap().len() > JOURNAL_SIZE_LIMIT as u64);
+
+        // A later writer resets the automatically checkpointed WAL. No manual
+        // checkpoint is needed, and the first connection remains open throughout.
+        let second_core = open_writer();
+        let second = &second_core.conn;
+        for conn in [first, second] {
+            let checkpoint: u32 = conn
+                .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(checkpoint, 1000);
+            let limit: i64 = conn
+                .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(limit, JOURNAL_SIZE_LIMIT);
+        }
+        second.execute("INSERT INTO t VALUES (x'01')", []).unwrap();
+        let retained = wal.metadata().unwrap().len();
+        assert!(retained > 0);
+        assert!(retained <= JOURNAL_SIZE_LIMIT as u64);
+        let rows: i64 = second
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 3);
     }
 
     #[test]

@@ -84,7 +84,10 @@ where
             "/v1/schemas",
             get(handle_list_schemas).post(handle_create_schema),
         )
-        .route("/v1/schemas/:schema_id", get(handle_get_schema))
+        .route(
+            "/v1/schemas/:schema_id",
+            get(handle_get_schema).delete(handle_delete_schema),
+        )
         .route(
             "/v1/schemas/:schema_id/migrations",
             get(handle_list_migrations).post(handle_create_migration),
@@ -385,12 +388,15 @@ async fn handle_create_namespace<C: Connector>(
 ) -> crate::Result<()> {
     let mut config = DatabaseConfig::default();
 
+    // keeps the schema from being deleted until the namespace is created
+    let mut _schema_guard = None;
     if let Some(schema_id) = req.schema_id {
         if req.dump_url.is_some() {
             return Err(Error::ManagedSchemaUsageError(
                 "a namespace with a managed schema can't be created from a dump".to_string(),
             ));
         }
+        _schema_guard = Some(app_state.namespaces.meta_store().lock_schemas().await);
         if app_state
             .namespaces
             .meta_store()
@@ -550,6 +556,33 @@ async fn handle_get_schema<C>(
 }
 
 #[utoipa::path(
+    delete,
+    path = "/v1/schemas/{schema_id}",
+    tag = "schemas",
+    summary = "Delete a managed schema and its migrations",
+    description = "Only a schema that no namespace uses can be deleted.",
+    params(("schema_id" = i64, Path, description = "Id of the schema")),
+    responses(
+        (status = 200),
+        (status = 404, description = "No such schema"),
+        (status = 409, description = "Namespaces still use the schema"),
+    ),
+    security(("admin_key" = [])),
+)]
+async fn handle_delete_schema<C>(
+    State(app_state): State<Arc<AppState<C>>>,
+    Path(schema_id): Path<i64>,
+) -> crate::Result<()> {
+    app_state
+        .namespaces
+        .meta_store()
+        .delete_schema(schema_id)
+        .await?;
+    tracing::info!(schema_id, "deleted schema");
+    Ok(())
+}
+
+#[utoipa::path(
     post,
     path = "/v1/schemas/{schema_id}/migrations",
     tag = "schemas",
@@ -561,6 +594,7 @@ async fn handle_get_schema<C>(
         (status = 200, body = SchemaMigration),
         (status = 400, description = "The statement is not made of valid DDL statements, or doesn't apply to the schema"),
         (status = 404, description = "No such schema"),
+        (status = 409, description = "The statement is the same as the latest migration of the schema"),
     ),
     security(("admin_key" = [])),
 )]

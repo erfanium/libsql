@@ -37,6 +37,7 @@ use super::{
         super::handle_create_schema,
         super::handle_list_schemas,
         super::handle_get_schema,
+        super::handle_delete_schema,
         super::handle_create_migration,
         super::handle_list_migrations,
         super::handle_get_migration,

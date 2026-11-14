@@ -73,6 +73,9 @@ struct MetaStoreInner {
     conn: tokio::sync::Mutex<MetaStoreConnection>,
     wal_manager: MetaStoreWalManager,
     schema_versions: RwLock<HashMap<i64, i64>>,
+    /// Held shared while a namespace is created with a schema, and exclusively while a schema is
+    /// deleted, so a schema can't be deleted under a namespace that is being created with it.
+    schema_usage: Arc<tokio::sync::RwLock<()>>,
 }
 
 fn setup_connection(conn: &rusqlite::Connection) -> Result<()> {
@@ -186,6 +189,7 @@ impl MetaStoreInner {
             conn: conn.into(),
             wal_manager,
             schema_versions: RwLock::new(schema_versions),
+            schema_usage: Default::default(),
         };
 
         if config.allow_recover_from_fs {
@@ -355,6 +359,20 @@ fn try_process(
     }
 
     Ok(())
+}
+
+fn namespaces_using_schema(conn: &rusqlite::Connection, schema_id: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT namespace, config FROM namespace_configs")?;
+    let mut rows = stmt.query(())?;
+    let mut users = Vec::new();
+    while let Some(row) = rows.next()? {
+        let config: Vec<u8> = row.get(1)?;
+        let config = metadata::DatabaseConfig::decode(&config[..])?;
+        if config.managed_schema_id == Some(schema_id) {
+            users.push(row.get(0)?);
+        }
+    }
+    Ok(users)
 }
 
 fn checkpoint(conn: &rusqlite::Connection) -> Result<()> {
@@ -620,6 +638,32 @@ impl MetaStore {
                 tracing::warn!("failed to checkpoint metastore: {e}");
             }
             Ok(migration)
+        })
+        .await
+    }
+
+    /// Keeps every schema from being deleted while the guard is held.
+    pub async fn lock_schemas(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.inner.schema_usage.clone().read_owned().await
+    }
+
+    /// Deletes a schema and its migrations, if no namespace uses it.
+    pub async fn delete_schema(&self, schema_id: i64) -> crate::Result<()> {
+        let _usage = self.inner.schema_usage.write().await;
+        let inner = self.inner.clone();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            let users = namespaces_using_schema(&tx, schema_id)?;
+            if !users.is_empty() {
+                return Err(Error::SchemaInUse(schema_id, users.join(", ")));
+            }
+            managed_schema::delete_schema(&tx, schema_id)?;
+            tx.commit()?;
+            inner.schema_versions.write().remove(&schema_id);
+            if let Err(e) = checkpoint(conn) {
+                tracing::warn!("failed to checkpoint metastore: {e}");
+            }
+            Ok(())
         })
         .await
     }

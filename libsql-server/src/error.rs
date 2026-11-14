@@ -112,6 +112,10 @@ pub enum Error {
     SchemaAlreadyExists(String),
     #[error("Migration `{1}` of schema `{0}` doesn't exist")]
     MigrationDoesntExist(i64, i64),
+    #[error("Migration already exists: it is the same as version {1} of schema `{0}`")]
+    MigrationAlreadyExists(i64, i64),
+    #[error("Schema `{0}` is still used by namespaces: {1}")]
+    SchemaInUse(i64, String),
     #[error("Invalid migration: {0}")]
     InvalidMigration(String),
     #[error("Managed schema usage error: {0}")]
@@ -211,6 +215,8 @@ impl IntoResponse for &Error {
             SchemaDoesntExist(_) => self.format_err(StatusCode::NOT_FOUND),
             SchemaAlreadyExists(_) => self.format_err(StatusCode::CONFLICT),
             MigrationDoesntExist(_, _) => self.format_err(StatusCode::NOT_FOUND),
+            MigrationAlreadyExists(_, _) => self.format_err(StatusCode::CONFLICT),
+            SchemaInUse(_, _) => self.format_err(StatusCode::CONFLICT),
             InvalidMigration(_) => self.format_err(StatusCode::BAD_REQUEST),
             ManagedSchemaUsageError(_) => self.format_err(StatusCode::BAD_REQUEST),
             ManagedSchemaMigrationFailed(_, _, _) => {

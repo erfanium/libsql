@@ -251,7 +251,7 @@ fn invalid_schema_requests_are_rejected() {
         assert_eq!(resp.status(), 409);
 
         let migrations = format!("http://primary:8080/v1/schemas/{schema_id}/migrations");
-        for statement in ["CREATE TABLE t (x)", "DROP TABLE missing", "SELECT 1"] {
+        for statement in ["CREATE TABLE t (y)", "DROP TABLE missing", "SELECT 1"] {
             let resp = client
                 .post(&migrations, json!({ "statement": statement }))
                 .await?;
@@ -308,6 +308,126 @@ fn invalid_schema_requests_are_rejected() {
             .post("http://primary:8080/v1/namespaces/foo/fork/bar", json!({}))
             .await?;
         assert_eq!(resp.status(), 400);
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn duplicate_migrations_are_rejected() {
+    let mut sim = Builder::new()
+        .simulation_duration(Duration::from_secs(1000))
+        .build();
+    let tmp = tempdir().unwrap();
+    make_primary(&mut sim, tmp.path().to_path_buf());
+
+    sim.client("client", async {
+        let client = Client::new();
+
+        let schema = client
+            .post(
+                "http://primary:8080/v1/schemas",
+                json!({ "name": "app", "statement": "CREATE TABLE t (x)" }),
+            )
+            .await?
+            .json_value()
+            .await?;
+        let migrations = format!(
+            "http://primary:8080/v1/schemas/{}/migrations",
+            schema["id"].as_i64().unwrap()
+        );
+
+        let statement = "CREATE INDEX IF NOT EXISTS t_x ON t (x)";
+        let resp = client
+            .post(&migrations, json!({ "statement": statement }))
+            .await?;
+        assert_eq!(resp.status(), 200);
+        let resp = client
+            .post(&migrations, json!({ "statement": statement }))
+            .await?;
+        assert_eq!(resp.status(), 409);
+        assert!(resp.body_string().await?.contains("already exists"));
+
+        let resp = client
+            .post(&migrations, json!({ "statement": "CREATE TABLE t (x)" }))
+            .await?;
+        // only the latest migration counts as a duplicate: this one fails the dry run instead
+        assert_eq!(resp.status(), 400);
+
+        let list = client.get(&migrations).await?.json_value().await?;
+        assert_eq!(list["migrations"].as_array().unwrap().len(), 2);
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn only_unused_schemas_can_be_deleted() {
+    let mut sim = Builder::new()
+        .simulation_duration(Duration::from_secs(1000))
+        .build();
+    let tmp = tempdir().unwrap();
+    make_primary(&mut sim, tmp.path().to_path_buf());
+
+    sim.client("client", async {
+        let client = Client::new();
+
+        let schema = client
+            .post(
+                "http://primary:8080/v1/schemas",
+                json!({ "name": "app", "statement": "CREATE TABLE t (x)" }),
+            )
+            .await?
+            .json_value()
+            .await?;
+        let schema_id = schema["id"].as_i64().unwrap();
+        let schema_url = format!("http://primary:8080/v1/schemas/{schema_id}");
+        client
+            .post(
+                &format!("{schema_url}/migrations"),
+                json!({ "statement": "CREATE TABLE u (y)" }),
+            )
+            .await?;
+        client
+            .post(
+                "http://primary:8080/v1/namespaces/foo/create",
+                json!({ "schema_id": schema_id }),
+            )
+            .await?;
+
+        let resp = client.delete(&schema_url, json!({})).await?;
+        assert_eq!(resp.status(), 409);
+        assert!(resp.body_string().await?.contains("foo"));
+        assert_eq!(client.get(&schema_url).await?.status(), 200);
+
+        let resp = client
+            .delete("http://primary:8080/v1/namespaces/foo", json!({}))
+            .await?;
+        assert_eq!(resp.status(), 200);
+
+        let resp = client.delete(&schema_url, json!({})).await?;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(client.get(&schema_url).await?.status(), 404);
+        assert_eq!(
+            client
+                .get(&format!("{schema_url}/migrations/1"))
+                .await?
+                .status(),
+            404
+        );
+        assert_eq!(client.delete(&schema_url, json!({})).await?.status(), 404);
+
+        let resp = client
+            .post(
+                "http://primary:8080/v1/namespaces/bar/create",
+                json!({ "schema_id": schema_id }),
+            )
+            .await?;
+        assert_eq!(resp.status(), 404);
 
         Ok(())
     });
