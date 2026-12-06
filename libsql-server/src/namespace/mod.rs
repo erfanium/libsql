@@ -14,12 +14,14 @@ use crate::replication::ReplicationInfo;
 use crate::stats::Stats;
 use crate::BLOCKING_RT;
 
+pub(crate) use self::cache::NamespaceLease;
 use self::managed_schema::AppliedSchemaVersion;
 use self::meta_store::MetaStoreHandle;
 pub use self::name::NamespaceName;
 pub use self::store::NamespaceStore;
 
 pub mod broadcasters;
+mod cache;
 pub(crate) mod configurator;
 pub mod managed_schema;
 pub mod meta_store;

@@ -9,11 +9,14 @@ use libsql_replication::rpc::replication::NAMESPACE_METADATA_KEY;
 use crate::connection::MakeConnection;
 use crate::database::Connection;
 use crate::error::Error;
-use crate::namespace::NamespaceName;
+use crate::namespace::{NamespaceLease, NamespaceName};
 
 use super::AppState;
 
-pub struct MakeConnectionExtractor(pub Arc<dyn MakeConnection<Connection = Connection>>);
+pub struct MakeConnectionExtractor(
+    pub Arc<dyn MakeConnection<Connection = Connection>>,
+    pub Arc<NamespaceLease>,
+);
 
 #[async_trait::async_trait]
 impl FromRequestParts<AppState> for MakeConnectionExtractor {
@@ -28,12 +31,11 @@ impl FromRequestParts<AppState> for MakeConnectionExtractor {
             state.disable_default_namespace,
             state.disable_namespaces,
         )?;
-        Ok(Self(
-            state
-                .namespaces
-                .with(ns, |ns| ns.db.connection_maker())
-                .await?,
-        ))
+        let (connection_maker, lease) = state
+            .namespaces
+            .with_lease(ns, |ns| ns.db.connection_maker())
+            .await?;
+        Ok(Self(connection_maker, lease))
     }
 }
 
@@ -90,7 +92,10 @@ fn try_namespace_from_metadata(metadata: &axum::http::HeaderValue) -> Result<Nam
         .and_then(|ns| NamespaceName::from_bytes(ns.into()))
 }
 
-pub struct MakeConnectionExtractorPath(pub Arc<dyn MakeConnection<Connection = Connection>>);
+pub struct MakeConnectionExtractorPath(
+    pub Arc<dyn MakeConnection<Connection = Connection>>,
+    pub Arc<NamespaceLease>,
+);
 #[async_trait::async_trait]
 impl FromRequestParts<AppState> for MakeConnectionExtractorPath {
     type Rejection = Error;
@@ -102,12 +107,11 @@ impl FromRequestParts<AppState> for MakeConnectionExtractorPath {
         let Path((ns, _)) = Path::<(NamespaceName, String)>::from_request_parts(parts, state)
             .await
             .map_err(|e| Error::InvalidPath(e.to_string()))?;
-        Ok(Self(
-            state
-                .namespaces
-                .with(ns, |ns| ns.db.connection_maker())
-                .await?,
-        ))
+        let (connection_maker, lease) = state
+            .namespaces
+            .with_lease(ns, |ns| ns.db.connection_maker())
+            .await?;
+        Ok(Self(connection_maker, lease))
     }
 }
 

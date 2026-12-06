@@ -33,9 +33,9 @@ pub(super) async fn handle_load(
         state.disable_namespaces,
     )?;
 
-    let conn_maker = state
+    let (conn_maker, lease) = state
         .namespaces
-        .with(namespace, |ns| {
+        .with_lease(namespace, |ns| {
             if !ns.db.is_primary() {
                 return Err(Error::NotAPrimary);
             }
@@ -45,9 +45,9 @@ pub(super) async fn handle_load(
             }
             Ok(ns.db.connection_maker())
         })
-        .await??;
+        .await?;
 
-    let conn = conn_maker.create().await?;
+    let conn = conn_maker?.create().await?;
 
     let body = body.timeout(IDLE_TIMEOUT).map(|chunk| match chunk {
         Ok(Ok(bytes)) => Ok(bytes),
@@ -67,6 +67,7 @@ pub(super) async fn handle_load(
     let started = Instant::now();
     let result = BLOCKING_RT
         .spawn_blocking(move || {
+            let _lease = lease;
             let frames = std::iter::from_fn(|| runtime.block_on(frames.next()));
             conn.with_raw(|conn| apply_load(conn, frames))
         })

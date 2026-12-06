@@ -132,7 +132,7 @@ fn parse_queries(queries: Vec<QueryObject>) -> crate::Result<Vec<Query>> {
 
 async fn handle_query(
     ctx: RequestContext,
-    MakeConnectionExtractor(connection_maker): MakeConnectionExtractor,
+    MakeConnectionExtractor(connection_maker, _lease): MakeConnectionExtractor,
     Json(query): Json<HttpQuery>,
 ) -> Result<axum::response::Response, Error> {
     LEGACY_HTTP_CALL.increment(1);
@@ -178,7 +178,7 @@ async fn handle_fallback() -> impl IntoResponse {
 
 async fn handle_hrana_pipeline(
     AxumState(state): AxumState<AppState>,
-    MakeConnectionExtractorPath(connection_maker): MakeConnectionExtractorPath,
+    MakeConnectionExtractorPath(connection_maker, _lease): MakeConnectionExtractorPath,
     ctx: RequestContext,
     axum::extract::Path((_, version)): axum::extract::Path<(String, String)>,
     req: Request<Body>,
@@ -270,7 +270,7 @@ where
                 ($endpoint:expr, $version:expr, $encoding:expr,) => {{
                     async fn handle_hrana(
                         AxumState(state): AxumState<AppState>,
-                        MakeConnectionExtractor(connection_maker): MakeConnectionExtractor,
+                        MakeConnectionExtractor(connection_maker, _lease): MakeConnectionExtractor,
                         ctx: RequestContext,
                         req: Request<Body>,
                     ) -> Result<Response<Body>, Error> {
