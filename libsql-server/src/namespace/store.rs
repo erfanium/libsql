@@ -1,13 +1,9 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use async_lock::RwLock;
+use async_lock::{RwLockReadGuard, RwLockWriteGuard};
 use chrono::NaiveDateTime;
-use futures::TryFutureExt;
-use moka::future::Cache;
-use once_cell::sync::OnceCell;
 use tokio::task::JoinSet;
-use tokio::time::{Duration, Instant};
+use tokio::time::Instant;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::broadcaster::BroadcastMsg;
@@ -20,12 +16,11 @@ use crate::replication::ReplicationInfo;
 use crate::stats::Stats;
 
 use super::broadcasters::{BroadcasterHandle, BroadcasterRegistry};
+use super::cache::{NamespaceCache, NamespaceLease};
 use super::configurator::{DynConfigurator, NamespaceConfigurators};
 use super::managed_schema;
 use super::meta_store::{MetaStore, MetaStoreHandle};
 use super::{Namespace, ResetCb, ResetOp, ResolveNamespacePathFn, RestoreOption};
-
-type NamespaceEntry = Arc<RwLock<Option<Namespace>>>;
 
 /// Stores and manage a set of namespaces.
 pub struct NamespaceStore {
@@ -41,10 +36,9 @@ impl Clone for NamespaceStore {
 }
 
 pub struct NamespaceStoreInner {
-    store: Cache<NamespaceName, NamespaceEntry>,
+    store: NamespaceCache,
     metadata: MetaStore,
     allow_lazy_creation: bool,
-    has_shutdown: AtomicBool,
     snapshot_at_shutdown: bool,
     broadcasters: BroadcasterRegistry,
     configurators: NamespaceConfigurators,
@@ -61,34 +55,11 @@ impl NamespaceStore {
         db_kind: DatabaseKind,
     ) -> crate::Result<Self> {
         tracing::trace!("Max active namespaces: {max_active_namespaces}");
-        let store = Cache::<NamespaceName, NamespaceEntry>::builder()
-            .async_eviction_listener(move |name, ns, cause| {
-                tracing::debug!("evicting namespace `{name}` asynchronously: {cause:?}");
-                // TODO(sarna): not clear if we should snapshot-on-evict...
-                // On the one hand, better to do so, because we have no idea
-                // for how long we're evicting a namespace.
-                // On the other, if there's lots of cache pressure, snapshotting
-                // very often will kill the machine's I/O.
-                Box::pin(async move {
-                    tracing::info!("namespace `{name}` deallocated");
-                    // shutdown namespace
-                    if let Some(ns) = ns.write().await.take() {
-                        if let Err(e) = ns.shutdown(snapshot_at_shutdown).await {
-                            tracing::error!("error deallocating `{name}`: {e}")
-                        }
-                    }
-                })
-            })
-            .max_capacity(max_active_namespaces as u64)
-            .time_to_idle(Duration::from_secs(86400))
-            .build();
-
         Ok(Self {
             inner: Arc::new(NamespaceStoreInner {
-                store,
+                store: NamespaceCache::new(max_active_namespaces, snapshot_at_shutdown),
                 metadata,
                 allow_lazy_creation,
-                has_shutdown: AtomicBool::new(false),
                 snapshot_at_shutdown,
                 broadcasters: Default::default(),
                 configurators,
@@ -102,9 +73,9 @@ impl NamespaceStore {
     }
 
     pub async fn destroy(&self, namespace: NamespaceName, prune_all: bool) -> crate::Result<()> {
-        if self.inner.has_shutdown.load(Ordering::Relaxed) {
-            return Err(Error::NamespaceStoreShutdown);
-        }
+        let lease = self.inner.store.pin(&namespace)?;
+        let mut entry = lease.entry.write().await;
+        self.inner.store.ensure_running()?;
 
         // destroy on-disk database and backups
         let db_config = tokio::task::spawn_blocking({
@@ -120,18 +91,16 @@ impl NamespaceStore {
         .await??;
 
         let mut bottomless_db_id_init = NamespaceBottomlessDbIdInit::FetchFromConfig;
-        if let Some(ns) = self.inner.store.remove(&namespace).await {
-            // deallocate in-memory resources
-            if let Some(ns) = ns.write().await.take() {
-                bottomless_db_id_init = NamespaceBottomlessDbIdInit::Provided(
-                    NamespaceBottomlessDbId::from_config(&ns.db_config_store.get()),
-                );
-                ns.destroy().await?;
-            }
+        if let Some(ns) = entry.take() {
+            bottomless_db_id_init = NamespaceBottomlessDbIdInit::Provided(
+                NamespaceBottomlessDbId::from_config(&ns.db_config_store.get()),
+            );
+            ns.destroy().await?;
         }
 
         self.cleanup(&namespace, &db_config, prune_all, bottomless_db_id_init)
             .await?;
+        self.inner.store.invalidate(&namespace).await;
 
         tracing::info!("destroyed namespace: {namespace}");
 
@@ -139,26 +108,20 @@ impl NamespaceStore {
     }
 
     pub async fn checkpoint(&self, namespace: NamespaceName) -> crate::Result<()> {
-        let entry = self
-            .inner
-            .store
-            .get_with(namespace.clone(), async { Default::default() })
-            .await;
-        let lock = entry.read().await;
+        let lease = self.inner.store.pin(&namespace)?;
+        let lock = lease.entry.read().await;
         if let Some(ns) = &*lock {
+            self.inner.store.retain(&lease).await;
             ns.checkpoint().await?;
         }
         Ok(())
     }
 
     pub async fn compact(&self, namespace: NamespaceName) -> crate::Result<bool> {
-        let entry = self
-            .inner
-            .store
-            .get_with(namespace.clone(), async { Default::default() })
-            .await;
-        let lock = entry.read().await;
+        let lease = self.inner.store.pin(&namespace)?;
+        let lock = lease.entry.read().await;
         if let Some(ns) = &*lock {
+            self.inner.store.retain(&lease).await;
             return Ok(ns.compact().await?);
         }
         Ok(false)
@@ -176,17 +139,9 @@ impl NamespaceStore {
         namespace: NamespaceName,
         restore_option: RestoreOption,
     ) -> anyhow::Result<()> {
-        // The process for reseting is as follow:
-        // - get a lock on the namespace entry, if the entry exists, then it's a lock on the entry,
-        // if it doesn't exist, insert an empty entry and take a lock on it
-        // - destroy the old namespace
-        // - create a new namespace and insert it in the held lock
-        let entry = self
-            .inner
-            .store
-            .get_with(namespace.clone(), async { Default::default() })
-            .await;
-        let mut lock = entry.write().await;
+        let lease = self.inner.store.pin(&namespace)?;
+        let mut lock = lease.entry.write().await;
+        self.inner.store.ensure_running()?;
         if let Some(ns) = lock.take() {
             ns.destroy().await?;
         }
@@ -205,6 +160,7 @@ impl NamespaceStore {
             .await?;
 
         lock.replace(ns);
+        self.inner.store.retain(&lease).await;
 
         Ok(())
     }
@@ -234,38 +190,22 @@ impl NamespaceStore {
         to_config: DatabaseConfig,
         timestamp: Option<NaiveDateTime>,
     ) -> crate::Result<()> {
-        if self.inner.has_shutdown.load(Ordering::Relaxed) {
-            return Err(Error::NamespaceStoreShutdown);
-        }
-
         // check that the source namespace exists
         if !self.inner.metadata.exists(&from).await {
             return Err(crate::error::Error::NamespaceDoesntExist(from.to_string()));
         }
 
-        let to_entry = self
-            .inner
-            .store
-            .get_with(to.clone(), async { Default::default() })
-            .await;
-        let mut to_lock = to_entry.write().await;
-        if to_lock.is_some() {
+        let to_lease = self.inner.store.pin(&to)?;
+        let mut to_lock = to_lease.entry.write().await;
+        self.inner.store.ensure_running()?;
+        if to_lock.is_some() || self.inner.metadata.exists(&to).await {
             return Err(crate::error::Error::NamespaceAlreadyExist(to.to_string()));
         }
 
-        // FIXME: we could potentially delete the namespace while trying to fork it
-        if !self.inner.metadata.exists(&from).await {
-            return Err(crate::Error::NamespaceDoesntExist(from.to_string()));
-        }
-
+        let from_lease = self.inner.store.pin(&from)?;
+        let from_lock = self.load_namespace(&from, &from_lease).await?;
+        let from_ns = from_lock.as_ref().expect("loaded source namespace");
         let from_config = self.inner.metadata.handle(from.clone()).await;
-        let from_entry = self
-            .load_namespace(&from, from_config.clone(), RestoreOption::Latest)
-            .await?;
-        let from_lock = from_entry.read().await;
-        let Some(from_ns) = &*from_lock else {
-            return Err(crate::error::Error::NamespaceDoesntExist(from.to_string()));
-        };
 
         struct Bomb {
             store: MetaStore,
@@ -313,6 +253,7 @@ impl NamespaceStore {
         handle.flush().await?;
         // defuse
         bomb.should_delete = false;
+        self.inner.store.retain(&to_lease).await;
 
         Ok(())
     }
@@ -321,48 +262,45 @@ impl NamespaceStore {
     where
         Fun: FnOnce(&Namespace) -> R,
     {
-        if namespace != NamespaceName::default()
-            && !self.inner.metadata.exists(&namespace).await
+        let (result, _) = self.with_lease(namespace, f).await?;
+        Ok(result)
+    }
+
+    pub(crate) async fn with_lease<Fun, R>(
+        &self,
+        namespace: NamespaceName,
+        f: Fun,
+    ) -> crate::Result<(R, Arc<NamespaceLease>)>
+    where
+        Fun: FnOnce(&Namespace) -> R,
+    {
+        self.check_exists(&namespace).await?;
+        let lease = self.inner.store.pin(&namespace)?;
+        let lock = self.load_namespace(&namespace, &lease).await?;
+        let ns = lock.as_ref().expect("loaded namespace");
+        managed_schema::migrate_to_latest(ns, &self.inner.metadata).await?;
+        let result = f(ns);
+        drop(lock);
+        Ok((result, lease))
+    }
+
+    async fn check_exists(&self, namespace: &NamespaceName) -> crate::Result<()> {
+        if namespace != &NamespaceName::default()
             && !self.inner.allow_lazy_creation
+            && !self.inner.metadata.exists(namespace).await
         {
             return Err(Error::NamespaceDoesntExist(namespace.to_string()));
         }
-
-        let f = {
-            let name = namespace.clone();
-            let meta_store = &self.inner.metadata;
-            move |ns: NamespaceEntry| async move {
-                let lock = ns.read().await;
-                match &*lock {
-                    Some(ns) => {
-                        managed_schema::migrate_to_latest(ns, meta_store).await?;
-                        Ok(f(ns))
-                    }
-                    // the namespace was taken out of the entry
-                    None => Err(Error::NamespaceDoesntExist(name.to_string())),
-                }
-            }
-        };
-
-        let handle = self.inner.metadata.handle(namespace.to_owned()).await;
-        f(self
-            .load_namespace(&namespace, handle, RestoreOption::Latest)
-            .await?)
-        .await
+        Ok(())
     }
 
     fn resolve_attach_fn(&self) -> ResolveNamespacePathFn {
-        static FN: OnceCell<ResolveNamespacePathFn> = OnceCell::new();
-        FN.get_or_init(|| {
-            Arc::new({
-                let store = self.clone();
-                move |ns: &NamespaceName| {
-                    tokio::runtime::Handle::current()
-                        .block_on(store.with(ns.clone(), |ns| ns.path.clone()))
-                }
-            })
+        let store = Arc::downgrade(&self.inner);
+        Arc::new(move |ns: &NamespaceName| {
+            let inner = store.upgrade().ok_or(Error::NamespaceStoreShutdown)?;
+            tokio::runtime::Handle::current()
+                .block_on(Self { inner }.with(ns.clone(), |ns| ns.path.clone()))
         })
-        .clone()
     }
 
     pub(crate) async fn make_namespace(
@@ -387,31 +325,33 @@ impl NamespaceStore {
         Ok(ns)
     }
 
-    async fn load_namespace(
+    async fn load_namespace<'a>(
         &self,
         namespace: &NamespaceName,
-        db_config: MetaStoreHandle,
-        restore_option: RestoreOption,
-    ) -> crate::Result<NamespaceEntry> {
-        let init = async {
-            let ns = self
-                .make_namespace(namespace, db_config, restore_option)
-                .await?;
-            Ok(Some(ns))
-        };
-
+        lease: &'a Arc<NamespaceLease>,
+    ) -> crate::Result<RwLockReadGuard<'a, Option<Namespace>>> {
         let before_load = Instant::now();
-        let ns = self
-            .inner
-            .store
-            .try_get_with(
-                namespace.clone(),
-                init.map_ok(|ns| Arc::new(RwLock::new(ns))),
-            )
-            .await?;
+        let lock = lease.entry.read().await;
+        let lock = if lock.is_some() {
+            lock
+        } else {
+            drop(lock);
+            let mut lock = lease.entry.write().await;
+            if lock.is_none() {
+                self.inner.store.ensure_running()?;
+                self.check_exists(namespace).await?;
+                let config = self.inner.metadata.handle(namespace.clone()).await;
+                let ns = self
+                    .make_namespace(namespace, config, RestoreOption::Latest)
+                    .await?;
+                lock.replace(ns);
+            }
+            RwLockWriteGuard::downgrade(lock)
+        };
+        self.inner.store.retain(lease).await;
         NAMESPACE_LOAD_LATENCY.record(before_load.elapsed());
 
-        Ok(ns)
+        Ok(lock)
     }
 
     #[tracing::instrument(skip_all, fields(namespace))]
@@ -421,6 +361,10 @@ impl NamespaceStore {
         restore_option: RestoreOption,
         db_config: DatabaseConfig,
     ) -> crate::Result<()> {
+        let lease = self.inner.store.pin(&namespace)?;
+        let mut lock = lease.entry.write().await;
+        self.inner.store.ensure_running()?;
+
         // With namespaces disabled, the default namespace can be auto-created,
         // otherwise it's an error.
         // FIXME: move the default namespace check out of this function.
@@ -435,12 +379,15 @@ impl NamespaceStore {
         tracing::debug!("storing db config");
         handle.store(db_config).await?;
         tracing::debug!("completed storing db config, loading namespace");
-        let entry = self
-            .load_namespace(&namespace, handle, restore_option)
-            .await?;
-        if let Some(ns) = &*entry.read().await {
-            managed_schema::migrate_to_latest(ns, &self.inner.metadata).await?;
+        if lock.is_none() {
+            let ns = self
+                .make_namespace(&namespace, handle, restore_option)
+                .await?;
+            lock.replace(ns);
         }
+        let ns = lock.as_ref().expect("created namespace");
+        managed_schema::migrate_to_latest(ns, &self.inner.metadata).await?;
+        self.inner.store.retain(&lease).await;
 
         tracing::debug!("completed loading namespace");
 
@@ -449,24 +396,21 @@ impl NamespaceStore {
 
     pub async fn shutdown(self) -> crate::Result<()> {
         let mut set = JoinSet::new();
-        self.inner.has_shutdown.store(true, Ordering::Relaxed);
-
-        for (_name, entry) in self.inner.store.iter() {
-            let snapshow_at_shutdown = self.inner.snapshot_at_shutdown;
-            let mut lock = entry.write().await;
-            if let Some(ns) = lock.take() {
-                set.spawn(async move {
-                    ns.shutdown(snapshow_at_shutdown).await?;
-                    Ok::<_, anyhow::Error>(())
-                });
-            }
+        for entry in self.inner.store.close() {
+            let snapshot_at_shutdown = self.inner.snapshot_at_shutdown;
+            set.spawn(async move {
+                let mut lock = entry.write().await;
+                if let Some(ns) = lock.take() {
+                    ns.shutdown(snapshot_at_shutdown).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            });
         }
 
         while let Some(_) = set.join_next().await.transpose()?.transpose()? {}
 
         self.inner.metadata.shutdown().await?;
-        self.inner.store.invalidate_all();
-        self.inner.store.run_pending_tasks().await;
+        self.inner.store.clear().await;
         Ok(())
     }
 
@@ -518,5 +462,112 @@ impl NamespaceStore {
         self.get_configurator()
             .cleanup(namespace, db_config, prune_all, bottomless_db_id_init)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Poll;
+
+    use libsql_replication::rpc::replication::sync_response::Message;
+    use tokio::sync::{mpsc, Semaphore};
+    use tokio::time::Duration;
+    use tokio_stream::StreamExt;
+
+    use super::*;
+    use crate::namespace::configurator::BaseNamespaceConfig;
+    use crate::namespace::meta_store::metastore_connection_maker;
+    use crate::rpc::replication::replication_log::{ReplicationLogService, SyncQuery};
+    use crate::Server;
+
+    #[tokio::test]
+    async fn sync_survives_namespace_eviction_during_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let server: Server = Server {
+            path: dir.path().into(),
+            disable_namespaces: false,
+            ..Default::default()
+        };
+        let (connect, wal_manager) = metastore_connection_maker(None, &server.path)
+            .await
+            .unwrap();
+        let metadata = MetaStore::new(
+            server.meta_store_config.clone(),
+            &server.path,
+            connect().unwrap(),
+            wal_manager,
+        )
+        .await
+        .unwrap();
+        let (stats_sender, _stats_receiver) = mpsc::channel(16);
+        let base_config = BaseNamespaceConfig {
+            base_path: server.path.clone(),
+            extensions: Arc::new([]),
+            stats_sender,
+            max_response_size: server.db_config.max_response_size,
+            max_total_response_size: server.db_config.max_total_response_size,
+            max_concurrent_connections: Arc::new(Semaphore::new(server.max_concurrent_connections)),
+            max_concurrent_requests: server.db_config.max_concurrent_requests,
+            encryption_config: None,
+            disable_intelligent_throttling: server.db_config.disable_intelligent_throttling,
+            connection_creation_timeout: None,
+        };
+        let (configurators, _) = server
+            .legacy_configurators(base_config, None, None)
+            .await
+            .unwrap();
+        let store = NamespaceStore::new(
+            false,
+            false,
+            1,
+            metadata,
+            configurators,
+            DatabaseKind::Primary,
+        )
+        .await
+        .unwrap();
+        let namespace = NamespaceName::from_string("tenant".to_owned()).unwrap();
+        store
+            .create(namespace.clone(), RestoreOption::Latest, Default::default())
+            .await
+            .unwrap();
+
+        let cache = &store.inner.store;
+        let entry = cache.pin(&namespace).unwrap().entry.clone();
+        // Stop sync between the cache lookup and reading the entry.
+        let guard = entry.write().await;
+        let replication = ReplicationLogService::new(store.clone(), None, false, false);
+        let sync = replication.sync(namespace.clone(), SyncQuery::default());
+        tokio::pin!(sync);
+        assert!(futures::poll!(&mut sync).is_pending());
+
+        // Explicit invalidation runs the same listener as capacity eviction.
+        let evict = cache.invalidate(&namespace);
+        tokio::pin!(evict);
+        drop(guard);
+
+        // Poll eviction first so it can clear the entry before the waiting sync reads it.
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            match futures::poll!(&mut evict) {
+                Poll::Ready(()) => sync.await,
+                Poll::Pending => tokio::join!(evict, sync).1,
+            }
+        })
+        .await
+        .expect("eviction and sync should both finish");
+        let mut sync =
+            result.expect("evicting an existing namespace must not break its initial sync");
+        assert!(store.exists(&namespace).await);
+
+        cache.invalidate(&namespace).await;
+        assert!(entry.read().await.is_some(), "the sync still holds a lease");
+        let mut trailer = None;
+        while let Some(message) = sync.messages.next().await {
+            if let Some(Message::Trailer(value)) = message.unwrap().message {
+                trailer = Some(value);
+            }
+        }
+        assert!(!trailer.unwrap().log_id.is_empty());
+        store.clone().shutdown().await.unwrap();
     }
 }

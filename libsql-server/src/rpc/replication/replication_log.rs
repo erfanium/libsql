@@ -22,7 +22,7 @@ use tonic::Status;
 use uuid::Uuid;
 
 use crate::connection::config::DatabaseConfig;
-use crate::namespace::{NamespaceName, NamespaceStore};
+use crate::namespace::{NamespaceLease, NamespaceName, NamespaceStore};
 use crate::replication::primary::frame_stream::FrameStream;
 use crate::replication::{LogReadError, ReplicationLogger};
 use crate::stats::Stats;
@@ -109,12 +109,13 @@ impl ReplicationLogService {
             usize,
             Arc<Stats>,
             impl Future<Output = ()>,
+            Arc<NamespaceLease>,
         ),
         Status,
     > {
-        let (logger, config, version, stats, config_changed) = self
+        let (namespace, lease) = self
             .namespaces
-            .with(namespace, |ns| -> Result<_, Status> {
+            .with_lease(namespace, |ns| -> Result<_, Status> {
                 let logger = ns
                     .db
                     .logger()
@@ -133,7 +134,8 @@ impl ReplicationLogService {
                 } else {
                     Status::internal(e.to_string())
                 }
-            })??;
+            })?;
+        let (logger, config, version, stats, config_changed) = namespace?;
 
         if verify_session {
             self.verify_session_token(req, version)?;
@@ -142,7 +144,7 @@ impl ReplicationLogService {
         // a replica that syncs is a use of the namespace, even when there is nothing to send
         stats.touch();
 
-        Ok((logger, config, version, stats, config_changed))
+        Ok((logger, config, version, stats, config_changed, lease))
     }
 
     fn encode_session_token(&self, version: usize) -> Uuid {
@@ -180,7 +182,7 @@ impl ReplicationLogService {
     /// The frames that bring a replica to the primary's current index, then the trailer, in one
     /// response. Needs no session token.
     pub async fn sync(&self, namespace: NamespaceName, req: SyncQuery) -> Result<Sync, Status> {
-        let (logger, _, _, stats, _) = self
+        let (logger, _, _, stats, _, lease) = self
             .logger_from_namespace(namespace, &tonic::Request::new(()), false)
             .await?;
 
@@ -231,6 +233,7 @@ impl ReplicationLogService {
             message: Some(SyncMessage::Frame(frame.data)),
         };
         let stream = async_stream::try_stream! {
+            let _lease = lease;
             for (snapshot, from) in snapshots {
                 let frames = snapshot_stream::make_snapshot_stream(snapshot, from, stats.clone());
                 tokio::pin!(frames);
@@ -331,7 +334,7 @@ impl ReplicationLog for ReplicationLogService {
         }
         let namespace = super::super::extract_namespace(self.disable_namespaces, &req)?;
 
-        let (logger, _, _, stats, config_changed) = self
+        let (logger, _, _, stats, config_changed, _) = self
             .logger_from_namespace(namespace.clone(), &req, true)
             .await?;
 
@@ -378,7 +381,7 @@ impl ReplicationLog for ReplicationLogService {
         }
         let namespace = super::super::extract_namespace(self.disable_namespaces, &req)?;
 
-        let (logger, _, _, stats, _) = self
+        let (logger, _, _, stats, _, _lease) = self
             .logger_from_namespace(namespace.clone(), &req, true)
             .await?;
 
@@ -426,7 +429,7 @@ impl ReplicationLog for ReplicationLogService {
                 guard.insert((replica_addr, namespace.clone()));
             }
         }
-        let (logger, config, version, _, _) =
+        let (logger, config, version, _, _, _lease) =
             self.logger_from_namespace(namespace, &req, false).await?;
 
         let session_hash = self.encode_session_token(version);
@@ -452,7 +455,7 @@ impl ReplicationLog for ReplicationLogService {
         }
         let namespace = super::super::extract_namespace(self.disable_namespaces, &req)?;
 
-        let (logger, _, _, stats, _) = self.logger_from_namespace(namespace, &req, true).await?;
+        let (logger, _, _, stats, _, _) = self.logger_from_namespace(namespace, &req, true).await?;
 
         let stats = if self.collect_stats {
             Some(stats)
